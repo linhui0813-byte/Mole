@@ -529,6 +529,19 @@ start_uninstall_metadata_refresh() {
 
 }
 
+# A mounted volume that holds another macOS installation (a second system on
+# the internal disk, a bootable external drive) keeps that system's apps, which
+# are not installed on the running Mac (#2139). The system volume carries
+# SystemVersion.plist and its data volume, where /Applications lives, the local
+# directory store. The sibling scan in lib/uninstall/batch.sh still reads these
+# volumes, so a same-bundle copy there keeps shared leftovers as before.
+uninstall_volume_holds_another_macos() {
+    local volume_root="$1"
+    [[ -e "$volume_root/System/Library/CoreServices/SystemVersion.plist" ]] && return 0
+    [[ -d "$volume_root/private/var/db/dslocal" ]] && return 0
+    return 1
+}
+
 uninstall_print_app_search_dirs() {
     local -a app_dirs=(
         "/Applications"
@@ -544,7 +557,7 @@ uninstall_print_app_search_dirs() {
     local nullglob_was_set=0
     shopt -q nullglob && nullglob_was_set=1
     shopt -s nullglob
-    for vol_app_dir in /Volumes/*/Applications; do
+    for vol_app_dir in "${_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT:-/Volumes}"/*/Applications; do
         [[ -d "$vol_app_dir" && -r "$vol_app_dir" ]] || continue
         if [[ -d "/Applications" && "$vol_app_dir" -ef "/Applications" ]]; then
             continue
@@ -552,6 +565,7 @@ uninstall_print_app_search_dirs() {
         if [[ -d "$HOME/Applications" && "$vol_app_dir" -ef "$HOME/Applications" ]]; then
             continue
         fi
+        uninstall_volume_holds_another_macos "${vol_app_dir%/Applications}" && continue
         app_dirs+=("$vol_app_dir")
     done
     if [[ $nullglob_was_set -eq 0 ]]; then
@@ -1775,8 +1789,16 @@ trap 'cleanup 143' TERM
 # Performs case-insensitive substring matching on app display names.
 # Returns matched entries from apps_data in selected_apps.
 match_apps_by_name() {
-    local -a search_terms=("$@")
+    # A blank word is a substring of every name, so it would select every app.
+    local -a search_terms=()
+    local raw_term
+    for raw_term in "$@"; do
+        if [[ -n "${raw_term//[[:space:]]/}" ]]; then
+            search_terms+=("$raw_term")
+        fi
+    done
     selected_apps=()
+    [[ ${#search_terms[@]} -gt 0 ]] || return 0
     local -a matched_indices=()
 
     # Lowercase every display name and bundle directory name in one tr pass,
@@ -1823,7 +1845,10 @@ match_apps_by_name() {
     # name, that is the query, UNLESS every word already exactly names its
     # own installed app: with Foo.app, Bar.app, and "Foo Bar.app" all
     # present, `mo uninstall Foo Bar` keeps its original two-app meaning
-    # rather than silently collapsing into the third.
+    # rather than silently collapsing into the third. Without an exact
+    # name, apps whose name holds the joined words are the query: zsh
+    # cannot pass "T3 Code (Beta)" unquoted, and "Code" alone also took
+    # Xcode and CrommaCode.
     if [[ ${#search_terms[@]} -gt 1 ]]; then
         local every_word_exact=true
         local word word_lower word_hit word_idx
@@ -1845,7 +1870,7 @@ match_apps_by_name() {
         done
         if [[ "$every_word_exact" == "false" ]]; then
             local joined_lower joined_app joined_idx=0
-            joined_lower=$(echo "$*" | /usr/bin/tr '[:upper:]' '[:lower:]')
+            joined_lower=$(echo "${search_terms[*]}" | /usr/bin/tr '[:upper:]' '[:lower:]')
             for joined_app in "${apps_data[@]}"; do
                 if [[ "${app_names_lower[$joined_idx]}" == "$joined_lower" || "${app_dirs_lower[$joined_idx]}" == "$joined_lower" ]]; then
                     selected_apps=("$joined_app")
@@ -1853,6 +1878,14 @@ match_apps_by_name() {
                 fi
                 joined_idx=$((joined_idx + 1))
             done
+            joined_idx=0
+            for joined_app in "${apps_data[@]}"; do
+                if [[ "${app_names_lower[$joined_idx]}" == *"$joined_lower"* || "${app_dirs_lower[$joined_idx]}" == *"$joined_lower"* ]]; then
+                    selected_apps+=("$joined_app")
+                fi
+                joined_idx=$((joined_idx + 1))
+            done
+            [[ ${#selected_apps[@]} -eq 0 ]] || return 0
         fi
     fi
 
@@ -2056,6 +2089,9 @@ uninstall_list_apps() {
         # gets the same treatment: a byte slice would split a CJK character.
         local name_trunc name_display_w name_byte_count name_printf_w
         local un_trunc un_display_w un_byte_count un_printf_w
+        # NAME drops invisible marks; UNINSTALL NAME keeps the bundle's bytes so
+        # a copied value still matches exactly in `mo uninstall <name>`.
+        mole_strip_invisible_marks app_name "$app_name"
         name_trunc=$(truncate_by_display_width "$app_name" 34)
         name_display_w=$(get_display_width "$name_trunc")
         un_trunc=$(truncate_by_display_width "$uninstall_name" 28)
@@ -2096,8 +2132,10 @@ main() {
     # Default to Trash routing so an accidental uninstall is recoverable.
     # The caller can opt back into rm -rf with --permanent. See #723.
     export MOLE_DELETE_MODE="${MOLE_DELETE_MODE:-trash}"
-    # Only the --with-data flag preselects personal data, never the environment.
-    MOLE_UNINSTALL_WITH_DATA=0
+    # The starting selection of the data review comes from the flags, never
+    # the environment: the app's own identifier data by default (`own`), every
+    # personal path with --with-data, none with --keep-data.
+    MOLE_UNINSTALL_WITH_DATA=own
 
     # Parse flags and collect app name arguments
     local -a app_name_args=()
@@ -2119,6 +2157,9 @@ main() {
                 ;;
             "--with-data")
                 MOLE_UNINSTALL_WITH_DATA=1
+                ;;
+            "--keep-data")
+                MOLE_UNINSTALL_WITH_DATA=0
                 ;;
             "--list")
                 list_mode=1
@@ -2363,6 +2404,7 @@ main() {
 
         for selected_app in "${selected_apps[@]}"; do
             IFS='|' read -r epoch app_path app_name bundle_id size last_used size_kb <<< "$selected_app"
+            app_name=$(_uninstall_display_text "$app_name")
 
             local display_name
             display_name=$(truncate_by_display_width "$app_name" "$name_trunc_limit")

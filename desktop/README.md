@@ -306,18 +306,15 @@ The additional dashboard source lives in this directory.
 ## Core and dashboard ownership
 
 The execution and metric-collection code comes from **Mole CLI (macOS)** at
-`tw93/Mole`. Our code lives entirely in `desktop/`, including any compatibility
-adapter needed by the graphical dashboard. The sole root-file exception is the
-marked dashboard delivery policy appended to `AGENTS.md`; its upstream text
-stays unchanged. Keep the other upstream root documentation, CLI entrypoint,
-`lib/`, `cmd/`, `internal/`, tests, and dependencies unchanged.
+`tw93/Mole`. The dashboard code, compatibility adapters, and delivery policy
+live in `desktop/`. Keep all tracked files outside `desktop/` identical to the
+pinned upstream snapshot.
 
 - `main` follows `upstream/main` by fast-forward only.
 - `native-dashboard` merges those upstream updates and owns the desktop app.
 - `desktop/UPSTREAM_COMMIT` records the exact upstream snapshot in use.
-- `desktop/check-upstream.sh` refuses a build if files outside `desktop/` differ
-  from that snapshot, except the appended policy above, or extra Go files could
-  enter the collector build. Edits to the upstream agent instructions still fail.
+- `desktop/check-upstream.sh` refuses a build if tracked files outside `desktop/`
+  differ from that snapshot or extra Go files could enter the collector build.
 - The build compiles the collector from the merged upstream source. It does not
   copy and maintain a second version of the engine.
 
@@ -349,7 +346,7 @@ verification evidence, and known upstream test limitations.
 
 ## Automatic dashboard delivery
 
-The appended policy in [AGENTS.md](../AGENTS.md) gives agents standing
+The policy in [desktop/AGENTS.md](AGENTS.md) gives agents standing
 authorization to validate, commit, push, and deploy every completed dashboard
 update. Stage only the reviewed dashboard and accompanying policy changes,
 push `origin/native-dashboard`, then quit the app, rebuild that committed

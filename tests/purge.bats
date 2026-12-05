@@ -265,6 +265,85 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "purge node_modules ignores Finder metadata as a package edit (#2157)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_artifact_in_use() { return 1; }
+purge_node_project_running() { return 1; }
+
+project="$HOME/www/finder-metadata"
+artifact="$project/node_modules"
+mkdir -p "$artifact/pkg"
+git init -q "$project"
+touch "$project/package.json" "$project/package-lock.json"
+touch -t 202001010000 "$artifact/pkg/index.js" "$artifact/pkg/.DS_Store"
+touch -t 202001020000 "$artifact/.package-lock.json"
+
+report_protection() {
+    local rc=0
+    is_protected_purge_artifact "$artifact" || rc=$?
+    printf '%s=%s\n' "$1" "$rc"
+}
+
+report_protection baseline
+touch "$artifact/pkg/.DS_Store"
+report_protection finder-only
+touch "$artifact/pkg/index.js"
+report_protection package-edit
+touch -t 202001010000 "$artifact/pkg/index.js"
+git -C "$project" add -f -- node_modules/pkg/.DS_Store
+report_protection tracked-finder-file
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'baseline=1\nfinder-only=1\npackage-edit=0\ntracked-finder-file=0' ]] || { echo "$output"; return 1; }
+}
+
+@test "purge node_modules ignores Vite and vitest caches as package edits" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_artifact_in_use() { return 1; }
+purge_node_project_running() { return 1; }
+
+project="$HOME/www/vitest-project"
+artifact="$project/node_modules"
+mkdir -p "$artifact/example"
+touch "$project/package.json" "$project/package-lock.json"
+touch -t 202001010000 "$artifact/example/index.js"
+touch -t 202001020000 "$artifact/.package-lock.json"
+
+report_protection() {
+    local rc=0
+    is_protected_purge_artifact "$artifact" || rc=$?
+    printf '%s=%s\n' "$1" "$rc"
+}
+fresh() { mkdir -p "$(dirname "$1")" && touch "$1"; }
+old() { touch -t 202001010000 "$1"; }
+
+report_protection baseline
+# What `vitest run` leaves behind with Vite 8 and vitest 5 defaults.
+fresh "$artifact/.vite/deps/_metadata.json"
+fresh "$artifact/.vite/vitest/da39a3ee5e6b4b0d3255bfef95601890afd80709/results.json"
+fresh "$artifact/.vite-temp/vite.config.ts.timestamp-1764600000000.mjs"
+fresh "$artifact/.vitest-cache/CACHEDIR.TAG"
+fresh "$artifact/.vitest-cache/2f3d4cc4495037a372de305eb40ef11d745f00f7"
+report_protection vite-caches
+fresh "$artifact/example/.vite/deps/chunk.js"
+report_protection nested-vite-dir
+old "$artifact/example/.vite/deps/chunk.js"
+fresh "$artifact/.vite-extra/patched.js"
+report_protection look-alike-name
+old "$artifact/.vite-extra/patched.js"
+touch "$artifact/example/index.js"
+report_protection package-edit
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'baseline=1\nvite-caches=1\nnested-vite-dir=0\nlook-alike-name=0\npackage-edit=0' ]] || { echo "$output"; return 1; }
+}
+
 @test "mole_purge_is_cloud_synced_path matches only exact cloud roots and descendants" {
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -1398,7 +1477,7 @@ purge_node_modules_is_protected() { return 1; }
 @test "scan_purge_targets: includes valid CACHEDIR.TAG directories in find mode" {
 	mkdir -p "$HOME/www/python-app/.custom-cache"
 	touch "$HOME/www/python-app/pyproject.toml"
-	printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$HOME/www/python-app/.custom-cache/CACHEDIR.TAG"
+	printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' > "$HOME/www/python-app/.custom-cache/CACHEDIR.TAG"
 
 	scan_output=$(mktemp)
 	result=$(/bin/bash -c "
@@ -1413,6 +1492,27 @@ purge_node_modules_is_protected() { return 1; }
 	rm -f "$scan_output"
 
 	[[ "$result" == "FOUND" ]]
+}
+
+@test "scan_purge_targets: a backup tool's CACHEDIR.TAG proves nothing outside a build output name" {
+	mkdir -p "$HOME/www/python-app/VMs" "$HOME/www/python-app/build" "$HOME/www/python-app/cargo-out"
+	touch "$HOME/www/python-app/pyproject.toml"
+	printf 'Signature: 8a477f597d28d172789f06886806bc55\n# restic\n' > "$HOME/www/python-app/VMs/CACHEDIR.TAG"
+	printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$HOME/www/python-app/build/CACHEDIR.TAG"
+	printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' > "$HOME/www/python-app/cargo-out/CACHEDIR.TAG"
+
+	scan_output=$(mktemp)
+	run /bin/bash -c "
+        source '$PROJECT_ROOT/lib/clean/project.sh'
+        MO_USE_FIND=1 scan_purge_targets '$HOME/www' '$scan_output'
+        cat '$scan_output'
+    "
+	rm -f "$scan_output"
+
+	[ "$status" -eq 0 ]
+	[[ "$output" != *"/python-app/VMs"* ]] || return 1
+	[[ "$output" == *"/python-app/build"* ]] || return 1
+	[[ "$output" == *"/python-app/cargo-out"* ]] || return 1
 }
 
 @test "scan_purge_targets: ignores invalid CACHEDIR.TAG signatures" {
@@ -1438,7 +1538,7 @@ purge_node_modules_is_protected() { return 1; }
 @test "scan_purge_targets: keeps CACHEDIR.TAG under Library out of purge scans" {
 	mkdir -p "$HOME/www/python-app/Library/fontconfig-cache"
 	touch "$HOME/www/python-app/pyproject.toml"
-	printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$HOME/www/python-app/Library/fontconfig-cache/CACHEDIR.TAG"
+	printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' > "$HOME/www/python-app/Library/fontconfig-cache/CACHEDIR.TAG"
 
 	scan_output=$(mktemp)
 	result=$(/bin/bash -c "
@@ -1821,6 +1921,33 @@ is_recently_modified "$HOME/www/active-project/node_modules"
 EOF
 
 	[ "$status" -eq 0 ]
+}
+
+@test "purge activity ignores contained Finder metadata timestamps (#2157)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+artifact="$HOME/www/finder-activity/target"
+mkdir -p "$artifact/debug"
+touch -t 202001010000 "$artifact/debug/.DS_Store" "$artifact/debug/.DS_Store.backup" "$artifact"
+
+report_activity() {
+    classify_purge_activity "$artifact"
+    printf '%s=%s\n' "$1" "$_PURGE_ACTIVITY_STATE"
+}
+
+report_activity baseline
+touch "$artifact/debug/.DS_Store"
+report_activity finder-only
+touch "$artifact/debug/.DS_Store.backup"
+report_activity other-file
+touch -t 202001010000 "$artifact/debug/.DS_Store.backup"
+touch "$artifact"
+report_activity directory
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'baseline=old\nfinder-only=old\nother-file=recent\ndirectory=recent' ]] || { echo "$output"; return 1; }
 }
 
 @test "is_recently_modified: marks old projects correctly" {
@@ -2531,6 +2658,59 @@ EOF
 	[[ "$output" == *"1 unmeasured"* ]] || return 1
 	[[ "$output" == *"Items: 1"* ]] || return 1
 	[[ "$output" != *"No artifacts were removed"* ]] || return 1
+}
+
+@test "purge colors its row and summary sizes by unit, like mo clean" {
+	run env -u NO_COLOR HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_node_modules_is_protected() { return 1; }
+for project in colors-gb colors-mb colors-kb; do
+    artifact="$HOME/www/$project/node_modules"
+    mkdir -p "$artifact"
+    printf 'payload\n' > "$artifact/file"
+    touch "$HOME/www/$project/package.json"
+    touch -t 202001010101 "$artifact" "$artifact/file"
+done
+PURGE_SEARCH_PATHS=("$HOME/www")
+get_dir_size_kb() {
+    case "$1" in
+        */colors-gb/*) printf '2000000\n' ;;
+        */colors-mb/*) printf '5000\n' ;;
+        *) printf '200\n' ;;
+    esac
+}
+safe_remove() { return 0; }
+MOLE_DRY_RUN=1 clean_project_artifacts < /dev/null
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	local rows="$output"
+	local esc=$'\033'
+	[[ "$rows" == *"colors-gb/node_modules${esc}[0m, ${esc}[0;31m2.05GB${esc}[0m"* ]] || { echo "$rows"; return 1; }
+	[[ "$rows" == *"colors-mb/node_modules${esc}[0m, ${esc}[0;33m5.1MB${esc}[0m"* ]] || { echo "$rows"; return 1; }
+	[[ "$rows" == *"colors-kb/node_modules${esc}[0m, ${esc}[0;32m205KB${esc}[0m"* ]] || { echo "$rows"; return 1; }
+
+	local dry
+	for dry in 1 0; do
+		run env -u NO_COLOR HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 MOLE_SKIP_MAIN=1 DRY="$dry" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/purge.sh"
+export MOLE_DRY_RUN="$DRY"
+clean_project_artifacts() {
+    PURGE_RUN_OUTCOME=completed
+    printf '5000\n' > "$HOME/.cache/mole/purge_stats"
+    printf '1\n' > "$HOME/.cache/mole/purge_count"
+}
+perform_purge < /dev/null
+EOF
+		[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+		if [[ "$dry" == 1 ]]; then
+			[[ "$output" == *"Would free approximately: ${esc}[0;33m5.1MB${esc}[0m"* ]] || { echo "$output"; return 1; }
+		else
+			[[ "$output" == *"Estimated space freed: ${esc}[0;33m5.1MB${esc}[0m"* ]] || { echo "$output"; return 1; }
+		fi
+	done
 }
 
 @test "clean_project_artifacts: handles empty menu options under set -u" {
@@ -3384,6 +3564,21 @@ export XDG_CACHE_HOME="$HOME/.cache"
 export TERM="dumb"
 PURGE_SEARCH_PATHS=("$HOME/www")
 
+# Fixed discovery, sizes and activity: host probes must not drop a row.
+scan_purge_targets() {
+	[[ "\$1" == "$HOME/www" ]] || return 1
+	printf '%s\n' "$HOME/www/alpha/node_modules" "$HOME/www/beta/node_modules" > "\$2"
+	printf '%s\n' "$HOME/www/alpha/node_modules" "$HOME/www/beta/node_modules" > "\$3"
+}
+get_dir_size_kb() {
+	case "\$1" in
+		"$HOME/www/alpha/node_modules") echo 5 ;;
+		"$HOME/www/beta/node_modules") echo 200 ;;
+		*) return 1 ;;
+	esac
+}
+is_recently_modified() { _PURGE_ACTIVITY_STATE=old; return 1; }
+
 # Override the interactive selector: dump the full-path array to the capture
 # file then cancel (return 1) so nothing is deleted.
 select_purge_categories() {
@@ -3433,6 +3628,21 @@ mkdir -p "$HOME/.cache/mole"
 export XDG_CACHE_HOME="$HOME/.cache"
 export TERM="dumb"
 PURGE_SEARCH_PATHS=("$HOME/www")
+
+# Fixed discovery, sizes and activity: host probes must not drop a row.
+scan_purge_targets() {
+	[[ "\$1" == "$HOME/www" ]] || return 1
+	printf '%s\n' "$HOME/www/alpha/node_modules" "$HOME/www/beta/node_modules" > "\$2"
+	printf '%s\n' "$HOME/www/alpha/node_modules" "$HOME/www/beta/node_modules" > "\$3"
+}
+get_dir_size_kb() {
+	case "\$1" in
+		"$HOME/www/alpha/node_modules") echo 5 ;;
+		"$HOME/www/beta/node_modules") echo 200 ;;
+		*) return 1 ;;
+	esac
+}
+is_recently_modified() { _PURGE_ACTIVITY_STATE=old; return 1; }
 
 select_purge_categories() {
 	echo "SIZES=\${PURGE_CATEGORY_SIZES:-}" > "$capture_file"
@@ -3492,12 +3702,13 @@ SCRIPT
 }
 
 @test "sort: project groups use aggregate size before artifact size" {
-	mkdir -p "$HOME/www/alpha/node_modules" "$HOME/www/alpha/.venv"
+	# beta is created first, so its project identity groups first without the size sort.
 	mkdir -p "$HOME/www/beta/node_modules"
-	echo '{}' > "$HOME/www/alpha/package.json"
+	mkdir -p "$HOME/www/zeta/node_modules" "$HOME/www/zeta/.venv"
+	echo '{}' > "$HOME/www/zeta/package.json"
 	echo '{}' > "$HOME/www/beta/package.json"
-	dd if=/dev/zero of="$HOME/www/alpha/node_modules/data" bs=1024 count=130 2>/dev/null
-	dd if=/dev/zero of="$HOME/www/alpha/.venv/data" bs=1024 count=110 2>/dev/null
+	dd if=/dev/zero of="$HOME/www/zeta/node_modules/data" bs=1024 count=130 2>/dev/null
+	dd if=/dev/zero of="$HOME/www/zeta/.venv/data" bs=1024 count=110 2>/dev/null
 	dd if=/dev/zero of="$HOME/www/beta/node_modules/data" bs=1024 count=200 2>/dev/null
 
 	local capture_file script_file
@@ -3512,6 +3723,23 @@ mkdir -p "$HOME/.cache/mole"
 export XDG_CACHE_HOME="$HOME/.cache"
 export TERM="dumb"
 PURGE_SEARCH_PATHS=("$HOME/www")
+
+# Fixed discovery, sizes and activity: host probes must not drop a row.
+# zeta sorts after beta by name and .venv is listed first, so both sorts must act.
+scan_purge_targets() {
+	[[ "\$1" == "$HOME/www" ]] || return 1
+	printf '%s\n' "$HOME/www/beta/node_modules" "$HOME/www/zeta/.venv" "$HOME/www/zeta/node_modules" > "\$2"
+	printf '%s\n' "$HOME/www/beta/node_modules" "$HOME/www/zeta/.venv" "$HOME/www/zeta/node_modules" > "\$3"
+}
+get_dir_size_kb() {
+	case "\$1" in
+		"$HOME/www/zeta/node_modules") echo 130 ;;
+		"$HOME/www/zeta/.venv") echo 110 ;;
+		"$HOME/www/beta/node_modules") echo 200 ;;
+		*) return 1 ;;
+	esac
+}
+is_recently_modified() { _PURGE_ACTIVITY_STATE=old; return 1; }
 
 select_purge_categories() {
 	local i=0
@@ -3536,8 +3764,8 @@ SCRIPT
 	path2=$(grep '^PATH\[2\]=' "$capture_file" | cut -d= -f2-)
 	rm -f "$capture_file"
 
-	[[ "$path0" == *"alpha/node_modules"* ]] || return 1
-	[[ "$path1" == *"alpha/.venv"* ]] || return 1
+	[[ "$path0" == *"zeta/node_modules"* ]] || return 1
+	[[ "$path1" == *"zeta/.venv"* ]] || return 1
 	[[ "$path2" == *"beta/node_modules"* ]] || return 1
 }
 
@@ -3597,12 +3825,11 @@ SCRIPT
 }
 
 @test "sort: cloud marker stays aligned across menu and full-path arrays" {
-	mkdir -p "$HOME/www/local-project/node_modules"
-	mkdir -p "$HOME/Library/CloudStorage/TestProvider/cloud-project/node_modules"
-	echo '{}' > "$HOME/www/local-project/package.json"
-	echo '{}' > "$HOME/Library/CloudStorage/TestProvider/cloud-project/package.json"
-	dd if=/dev/zero of="$HOME/www/local-project/node_modules/data" bs=1024 count=200 2>/dev/null
-	dd if=/dev/zero of="$HOME/Library/CloudStorage/TestProvider/cloud-project/node_modules/data" bs=1024 count=5 2>/dev/null
+	local local_artifact="$HOME/www/local-project/node_modules"
+	local cloud_artifact="$HOME/Library/CloudStorage/TestProvider/cloud-project/node_modules"
+	mkdir -p "$local_artifact" "$cloud_artifact"
+	echo '{}' > "${local_artifact%/*}/package.json"
+	echo '{}' > "${cloud_artifact%/*}/package.json"
 
 	local capture_file script_file
 	capture_file=$(mktemp "$HOME/sort_cloud_capture.XXXXXX")
@@ -3611,11 +3838,31 @@ SCRIPT
 	cat > "$script_file" << SCRIPT
 set -euo pipefail
 source "$PROJECT_ROOT/lib/clean/project.sh"
-purge_node_modules_is_protected() { return 1; }
 mkdir -p "$HOME/.cache/mole"
 export XDG_CACHE_HOME="$HOME/.cache"
 export TERM="dumb"
 PURGE_SEARCH_PATHS=("$HOME/www" "$HOME/Library/CloudStorage")
+
+# Give the menu two verified candidates so host probes cannot drop a row.
+# CloudStorage sorts before www at discovery, so the larger local row must move first.
+scan_purge_targets() {
+	local artifact
+	case "\$1" in
+		"$HOME/www") artifact="$local_artifact" ;;
+		"$HOME/Library/CloudStorage") artifact="$cloud_artifact" ;;
+		*) return 1 ;;
+	esac
+	printf '%s\n' "\$artifact" > "\$2"
+	printf '%s\n' "\$artifact" > "\$3"
+}
+get_dir_size_kb() {
+	case "\$1" in
+		"$local_artifact") echo 200 ;;
+		"$cloud_artifact") echo 5 ;;
+		*) return 1 ;;
+	esac
+}
+is_recently_modified() { _PURGE_ACTIVITY_STATE=old; return 1; }
 
 select_purge_categories() {
 	local i=0
@@ -4982,7 +5229,7 @@ EOF
 	local root="$HOME/sites-1666-calls"
 	mkdir -p "$root/a/node_modules" "$root/b/.cache"
 	touch "$root/a/package.json" "$root/b/package.json"
-	printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$root/b/.cache/CACHEDIR.TAG"
+	printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' > "$root/b/.cache/CACHEDIR.TAG"
 	local stub="$HOME/find-1666-calls" log="$HOME/find-1666-calls.log"
 	cat > "$stub" <<'STUB'
 #!/bin/bash
@@ -5017,7 +5264,8 @@ EOF
 }
 
 @test "purge keeps target and CACHEDIR.TAG depth coverage when walking scan units (#1666)" {
-	local sig='Signature: 8a477f597d28d172789f06886806bc55'
+	# Cargo's own tag: a bare tag proves nothing under a name that is no target.
+	local sig=$'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.'
 	local box="$HOME/parity-1666"
 	local container="$box/container" project="$box/project"
 	# Container root: targets at depth 1, 2, 6 and 7; tags at depth 2, 3, 7 and 8.
@@ -5073,7 +5321,8 @@ EOF
 }
 
 @test "purge never offers a CACHEDIR.TAG directory inside a depth-one .git or Library (#1666)" {
-	local sig='Signature: 8a477f597d28d172789f06886806bc55'
+	# Cargo's own tag, so only the prune can keep these folders out.
+	local sig=$'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.'
 	local root="$HOME/git-tag-1666"
 	mkdir -p "$root/node_modules" "$root/Library/cache"
 	touch "$root/package.json"
@@ -5771,6 +6020,113 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "purge offers the Lake package builds its manifest names below the depth limit, once each" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_node_project_running() { return 1; }
+purge_artifact_in_use() { return 1; }
+
+root="$HOME/git-repos"
+manifest() {
+    printf '{"version": "1.3.0",\n "packagesDir": "%s",\n "packages":\n [{"type": "git", "subDir": null, "name": "mathlib", "meta": {"name": "nested-only"}},\n  {"type": "git", "subDir": null, "name": "batteries"},\n  {"type": "git", "name": "linked"}],\n "name": "Workspace"}\n' "$1"
+}
+# Lake's layout: the workspace builds into .lake/build and clones each
+# dependency into .lake/packages/<name>, a Git checkout that ignores its own
+# .lake/build.
+lake_workspace() {
+    local project="$1" package
+    mkdir -p "$project/.lake/build/lib" "$project/.lake/config"
+    touch "$project/lakefile.toml" "$project/.lake/build/lib/Workspace.olean"
+    manifest .lake/packages > "$project/lake-manifest.json"
+    for package in mathlib batteries stray Workspace nested-only; do
+        mkdir -p "$project/.lake/packages/$package/.lake/build/lib"
+        touch "$project/.lake/packages/$package/lakefile.lean" "$project/.lake/packages/$package/.lake/build/lib/$package.olean"
+        git init -q "$project/.lake/packages/$package"
+        printf '/.lake\n' > "$project/.lake/packages/$package/.gitignore"
+    done
+}
+deep="$root/github.com/org/deep" # package builds 8 levels below the root
+lake_workspace "$deep"
+# Inside the root, so only the symlink check keeps it out.
+mkdir -p "$root/linked-target" "$deep/.lake/packages/linked/.lake"
+ln -s "$root/linked-target" "$deep/.lake/packages/linked/.lake/build"
+compact="$root/github.com/org/compact" # compact JSON with no spaces around colons
+mkdir -p "$compact/.lake/build/lib" "$compact/.lake/packages/aesop/.lake/build/lib"
+touch "$compact/lakefile.lean" "$compact/.lake/build/lib/Compact.olean" "$compact/.lake/packages/aesop/.lake/build/lib/aesop.olean"
+printf '{"version":"1.3.0","packagesDir":".lake/packages","packages":[{"type":"git","name":"aesop"}],"name":"Compact"}\n' > "$compact/lake-manifest.json"
+shallow="$root/shallow" # package builds 5 levels below, which the walk reaches too
+lake_workspace "$shallow"
+not_lake="$root/github.com/org/not-lake" # a .lake with no lakefile beside it
+mkdir -p "$not_lake/.lake/build" "$not_lake/.lake/packages/mathlib/.lake/build"
+manifest .lake/packages > "$not_lake/lake-manifest.json"
+custom="$root/github.com/org/custom" # packages kept elsewhere by the manifest
+mkdir -p "$custom/.lake/build" "$custom/.lake/packages/mathlib/.lake/build"
+touch "$custom/lakefile.lean"
+manifest deps > "$custom/lake-manifest.json"
+
+count() { printf '%s\n' "$results" | /usr/bin/grep -cxF -- "$1" || true; }
+for force_find in 0 1; do
+    out_file=$(mktemp)
+    MO_USE_FIND="$force_find" scan_purge_targets "$root" "$out_file"
+    results=$(cat "$out_file")
+    rm -f "$out_file"
+    [[ $(count "$deep/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/mathlib/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/batteries/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/stray/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/Workspace/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/nested-only/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/linked/.lake/build") -eq 0 ]] || exit 1
+    [[ "$results" != *"linked"* ]] || exit 1
+    [[ $(count "$compact/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$compact/.lake/packages/aesop/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$shallow/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$shallow/.lake/packages/mathlib/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$not_lake/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$not_lake/.lake/packages/mathlib/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$custom/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$custom/.lake/packages/mathlib/.lake/build") -eq 0 ]] || exit 1
+    while IFS= read -r line; do
+        case "$line" in
+            */.lake | */.lake/packages | */.lake/packages/* | */.lake/config)
+                [[ "$line" == */.lake/packages/*/.lake/build ]] || exit 1
+                ;;
+        esac
+    done <<< "$results"
+done
+
+# Under a cloud-synced root the walk never checked the deeper folders for
+# online-only content, so nothing below its depth limit is listed there.
+lake_package_build_dirs "$deep/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 2 ]] || exit 1
+# A malformed manifest whose packages field is an object instead of an array is ignored.
+dict_pkg="$root/github.com/org/dict-pkg"
+mkdir -p "$dict_pkg/.lake/build" "$dict_pkg/.lake/packages/mathlib/.lake/build"
+touch "$dict_pkg/lakefile.lean"
+printf '{"packagesDir":".lake/packages","packages":{"0":{"name":"mathlib"}}}\n' > "$dict_pkg/lake-manifest.json"
+lake_package_build_dirs "$dict_pkg/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || { echo "dict packages: ${_PURGE_LAKE_PACKAGE_BUILDS[*]}"; exit 1; }
+# An already-expired scan deadline lists nothing instead of running unbounded probes.
+lake_package_build_dirs "$deep/.lake/build" "$SECONDS"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || { echo "expired deadline: ${_PURGE_LAKE_PACKAGE_BUILDS[*]}"; exit 1; }
+# A manifest read that times out partway lists nothing, not the names read so far.
+run_with_timeout() {
+    if [[ "$*" == *"packages.1.name"* ]]; then return 124; fi
+    shift
+    "$@"
+}
+lake_package_build_dirs "$deep/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || { echo "partial: ${_PURGE_LAKE_PACKAGE_BUILDS[*]}"; exit 1; }
+cloud="$HOME/Library/CloudStorage/Dropbox/lean/deep"
+mkdir -p "${cloud%/*}"
+cp -R "$deep" "$cloud"
+lake_package_build_dirs "$cloud/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || exit 1
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "purge final sink refuses any artifact with open files and removes it once closed" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -6297,6 +6653,511 @@ rm -f "$count_file"
 echo "CALLS=$lsof_calls"
 [[ "$lsof_calls" -eq 1 ]] || exit 1
 [[ "$results" == *p6/target* ]]
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "purge_artifact_launch_agent_protected protects direct Program and ProgramArguments references" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    local worker="$HOME/www/la-worker"
+    local idle="$HOME/www/la-idle"
+    mkdir -p "$la_dir" "$worker/.venv/bin" "$idle/.venv/bin"
+    touch "$worker/pyproject.toml" "$worker/.venv/pyvenv.cfg" "$idle/pyproject.toml" "$idle/.venv/pyvenv.cfg"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.worker.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.worker</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$worker/.venv/bin/python</string>
+        <string>-m</string>
+        <string>worker</string>
+    </array>
+</dict>
+</plist>
+EOF
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" WORKER="$worker" IDLE="$idle" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+run_with_timeout() {
+    shift
+    case "$1" in
+        /usr/sbin/lsof) printf 'p123\nfcwd\nn/unrelated\nf3\nn/elsewhere\n' ;;
+        pgrep) return 1 ;;
+        *) "$@" ;;
+    esac
+}
+worker_rc=0
+is_protected_purge_artifact "$WORKER/.venv" || worker_rc=$?
+echo "WORKER_RC=$worker_rc REASON=${PURGE_PROTECTION_REASON:-}"
+idle_rc=0
+is_protected_purge_artifact "$IDLE/.venv" || idle_rc=$?
+echo "IDLE_RC=$idle_rc REASON=${PURGE_PROTECTION_REASON:-}"
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"WORKER_RC=0 REASON=launch_agent"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"IDLE_RC=1 REASON="* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge_artifact_launch_agent_protected protects EnvironmentVariables PATH and VIRTUAL_ENV references" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    local node_proj="$HOME/www/la-env-node"
+    local py_proj="$HOME/www/la-env-py"
+    local sib_proj="$HOME/www/la-env-sibling"
+    mkdir -p "$la_dir" "$node_proj/node_modules/.bin" "$py_proj/.venv/bin" "$sib_proj/node_modules"
+    touch "$node_proj/package.json" "$py_proj/pyproject.toml" "$py_proj/.venv/pyvenv.cfg" "$sib_proj/package.json"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.env.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.env</string>
+    <key>Program</key>
+    <string>/usr/bin/true</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>$node_proj/node_modules/.bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+        <key>VIRTUAL_ENV</key>
+        <string>$py_proj/.venv</string>
+    </dict>
+</dict>
+</plist>
+EOF
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" NODE_PROJ="$node_proj" PY_PROJ="$py_proj" SIB_PROJ="$sib_proj" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+run_with_timeout() {
+    shift
+    case "$1" in
+        /usr/sbin/lsof) printf 'p123\nfcwd\nn/unrelated\nf3\nn/elsewhere\n' ;;
+        pgrep) return 1 ;;
+        *) "$@" ;;
+    esac
+}
+node_rc=0
+purge_artifact_launch_agent_protected "$NODE_PROJ/node_modules" || node_rc=$?
+py_rc=0
+purge_artifact_launch_agent_protected "$PY_PROJ/.venv" || py_rc=$?
+sib_rc=0
+purge_artifact_launch_agent_protected "$SIB_PROJ/node_modules" || sib_rc=$?
+echo "NODE=$node_rc PY=$py_rc SIB=$sib_rc"
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"NODE=0 PY=0 SIB=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge_artifact_launch_agent_protected protects project runtime artifacts via WorkingDirectory without protecting sibling worktrees" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    local main_proj="$HOME/www/mcp-server"
+    local sibling_wt="$HOME/www/mcp-server.old-worktree"
+    mkdir -p "$la_dir" "$main_proj/node_modules" "$main_proj/runner" "$sibling_wt/node_modules"
+    touch "$main_proj/package.json" "$main_proj/runner/start.sh" "$sibling_wt/package.json"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.mcp.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.mcp</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>$main_proj/runner/start.sh</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>$main_proj</string>
+</dict>
+</plist>
+EOF
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MAIN_PROJ="$main_proj" SIBLING_WT="$sibling_wt" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+main_rc=0
+purge_artifact_launch_agent_protected "$MAIN_PROJ/node_modules" || main_rc=$?
+sib_rc=0
+purge_artifact_launch_agent_protected "$SIBLING_WT/node_modules" || sib_rc=$?
+echo "MAIN=$main_rc SIBLING=$sib_rc"
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"MAIN=0 SIBLING=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge_artifact_launch_agent_protected ignores container WorkingDirectory and non-runtime caches" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    local proj="$HOME/www/container-child"
+    mkdir -p "$la_dir" "$proj/node_modules" "$proj/.pytest_cache"
+    touch "$proj/package.json" "$proj/pyproject.toml"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.container.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.container</string>
+    <key>Program</key>
+    <string>/bin/sleep</string>
+    <key>WorkingDirectory</key>
+    <string>$HOME/www</string>
+</dict>
+</plist>
+EOF
+    cat > "$la_dir/com.example.project.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.project</string>
+    <key>Program</key>
+    <string>/bin/sleep</string>
+    <key>WorkingDirectory</key>
+    <string>$proj</string>
+</dict>
+</plist>
+EOF
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PROJ="$proj" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+pytest_rc=0
+purge_artifact_launch_agent_protected "$PROJ/.pytest_cache" || pytest_rc=$?
+rm -f "$HOME/Library/LaunchAgents/com.example.project.plist"
+_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE=""
+container_rc=0
+purge_artifact_launch_agent_protected "$PROJ/node_modules" || container_rc=$?
+echo "PYTEST=$pytest_rc CONTAINER=$container_rc"
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"PYTEST=1 CONTAINER=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge_artifact_launch_agent_protected parses binary plists and ignores corrupt plists" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    local proj="$HOME/www/bin-plist-proj"
+    mkdir -p "$la_dir" "$proj/dist"
+    touch "$proj/package.json"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.corrupt.plist" <<'EOF'
+not valid plist xml or binary
+EOF
+    cat > "$la_dir/com.example.binary.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.binary</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$proj/dist/server</string>
+    </array>
+</dict>
+</plist>
+EOF
+    /usr/bin/plutil -convert binary1 "$la_dir/com.example.binary.plist"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PROJ="$proj" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+rc=0
+purge_artifact_launch_agent_protected "$PROJ/dist" || rc=$?
+echo "BINARY_RC=$rc"
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"BINARY_RC=0"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge discovery scans LaunchAgent plists once per filter pass" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    mkdir -p "$la_dir"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.one.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.one</string>
+    <key>Program</key>
+    <string>$HOME/www/p2/target/release/app</string>
+</dict>
+</plist>
+EOF
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+count_file=$(mktemp)
+items=""
+for i in 1 2 3 4 5 6; do
+    mkdir -p "$HOME/www/p$i/target"
+    touch "$HOME/www/p$i/Cargo.toml"
+    items+="$HOME/www/p$i/target"$'\n'
+done
+run_with_timeout() {
+    shift
+    case "$1" in
+        /usr/sbin/lsof) printf 'p123\nfcwd\nn/unrelated\nf3\nn/elsewhere\n' ;;
+        /usr/bin/plutil) echo plutil >> "$count_file"; /usr/bin/plutil "${@:2}" ;;
+        pgrep) return 1 ;;
+        *) "$@" ;;
+    esac
+}
+results=$(printf '%s' "$items" | filter_protected_artifacts)
+plutil_calls=$(wc -l < "$count_file" | tr -d ' ')
+rm -f "$count_file"
+echo "PLUTIL_CALLS=$plutil_calls"
+[[ "$plutil_calls" -eq 1 ]] || exit 1
+[[ "$results" == *p1/target* ]] || exit 1
+[[ "$results" != *p2/target* ]]
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"PLUTIL_CALLS=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge removal checks reread LaunchAgent plists only after the folder changes" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    mkdir -p "$la_dir"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.one.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.one</string>
+    <key>Program</key>
+    <string>$HOME/www/p1/target/release/app</string>
+</dict>
+</plist>
+EOF
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+count_file=$(mktemp)
+for i in 1 2 3 4 5 6; do
+    mkdir -p "$HOME/www/p$i/target"
+    touch "$HOME/www/p$i/Cargo.toml"
+done
+run_with_timeout() {
+    shift
+    case "$1" in
+        /usr/bin/plutil) echo plutil >> "$count_file"; /usr/bin/plutil "${@:2}" ;;
+        *) "$@" ;;
+    esac
+}
+calls() { wc -l < "$count_file" | tr -d ' '; }
+# The review, the delete loop and the final guard each ask once per folder,
+# seconds apart; an unchanged folder is read once.
+for i in 2 3 4 5 6; do
+    rc=0
+    purge_artifact_launch_agent_protected "$HOME/www/p$i/target" || rc=$?
+    [[ $rc -eq 1 ]] || { echo "p$i rc=$rc"; exit 1; }
+    SECONDS=$((SECONDS + 3))
+done
+echo "UNCHANGED_CALLS=$(calls)"
+[[ $(calls) -eq 1 ]] || exit 1
+# A plist written between two checks is read at the next one.
+sed "s#/www/p1/#/www/p6/#; s#com.example.one#com.example.two#" \
+    "$HOME/Library/LaunchAgents/com.example.one.plist" > "$HOME/Library/LaunchAgents/com.example.two.plist"
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p6/target" || rc=$?
+[[ $rc -eq 0 ]] || { echo "new reference rc=$rc"; exit 1; }
+[[ $(calls) -eq 3 ]] || { echo "after change calls=$(calls)"; exit 1; }
+# A plist linked in from elsewhere (a dotfiles checkout) is followed, so an edit
+# to its target is seen too.
+mkdir -p "$HOME/dotfiles"
+sed "s#/www/p1/#/www/p5/#; s#com.example.one#com.example.three#" \
+    "$HOME/Library/LaunchAgents/com.example.one.plist" > "$HOME/dotfiles/three.plist"
+/usr/bin/sed -i '' "s#/www/p5/#/www/p4/#" "$HOME/dotfiles/three.plist"
+ln -s "$HOME/dotfiles/three.plist" "$HOME/Library/LaunchAgents/com.example.three.plist"
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p4/target" || rc=$?
+[[ $rc -eq 0 ]] || { echo "linked rc=$rc"; exit 1; }
+SECONDS=$((SECONDS + 3))
+/usr/bin/sed -i '' "s#/www/p4/#/www/p5/#" "$HOME/dotfiles/three.plist"
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p5/target" || rc=$?
+[[ $rc -eq 0 ]] || { echo "edited link target rc=$rc"; exit 1; }
+# A stalled stat on a symlinked LaunchAgent fails closed (status 2) instead of
+# hanging or reusing the previous snapshot.
+run_with_timeout() {
+    shift
+    case "$1" in
+        "$STAT_BSD") return 124 ;;
+        *) "$@" ;;
+    esac
+}
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p2/target" || rc=$?
+[[ $rc -eq 2 ]] || { echo "stalled stat rc=$rc"; exit 1; }
+rm -f "$count_file"
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"UNCHANGED_CALLS=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge fails closed when LaunchAgents directory is unreadable" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    local proj="$HOME/www/unreadable-la"
+    mkdir -p "$la_dir" "$proj/target"
+    touch "$proj/Cargo.toml"
+    chmod 000 "$la_dir"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PROJ="$proj" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+run_with_timeout() {
+    shift
+    case "$1" in
+        /usr/sbin/lsof) printf 'p123\nfcwd\nn/unrelated\nf3\nn/elsewhere\n' ;;
+        pgrep) return 1 ;;
+        *) "$@" ;;
+    esac
+}
+rc=0
+is_protected_purge_artifact "$PROJ/target" || rc=$?
+echo "RC=$rc UNVERIFIED=$PURGE_PROTECTION_UNVERIFIED"
+SCRIPT
+    chmod 755 "$la_dir"
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=0 UNVERIFIED=true"* ]] || { echo "$output"; return 1; }
+}
+
+@test "a selected build folder refused because a LaunchAgent references it says so" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    local project="$HOME/www/la-selected"
+    mkdir -p "$la_dir" "$project/dist" "$HOME/.config/mole" "$HOME/.cache/mole"
+    touch "$project/package.json"
+    head -c 4096 /dev/zero > "$project/dist/server.js"
+    touch -t 202001010000 "$project/dist/server.js" "$project/dist" "$project/package.json"
+    printf '%s\n' "$HOME/www" > "$HOME/.config/mole/purge_paths"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.selected.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.selected</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/node</string>
+        <string>$project/dist/server.js</string>
+    </array>
+</dict>
+</plist>
+EOF
+    local mode dry real
+    for mode in 1 0; do
+        run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY="$mode" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/project.sh"
+filter_protected_artifacts() { cat; }
+eval "real_$(declare -f is_protected_purge_artifact)"
+protection_calls=0
+is_protected_purge_artifact() {
+    [[ "$1" == */www/la-selected/dist ]] && protection_calls=$((protection_calls + 1))
+    if [[ $protection_calls -eq 1 && "$1" == */www/la-selected/dist ]]; then
+        PURGE_PROTECTION_UNVERIFIED=false
+        PURGE_PROTECTION_REASON=""
+        return 1
+    fi
+    real_is_protected_purge_artifact "$@"
+}
+MOLE_DRY_RUN="$DRY" MOLE_PURGE_YES=1 clean_project_artifacts < /dev/null || true
+SCRIPT
+        if [[ "$mode" == 1 ]]; then dry="$output"; else real="$output"; fi
+    done
+    rm -f "$la_dir"/*.plist
+    [ -f "$project/dist/server.js" ] || { echo "$real"; return 1; }
+    [[ "$dry" != *"[DRY RUN] ~/www/la-selected/dist"* ]] || { echo "$dry"; return 1; }
+    [[ "$dry" == *"referenced by a LaunchAgent"* ]] || { echo "$dry"; return 1; }
+    [[ "$real" == *"referenced by a LaunchAgent"* ]] || { echo "$real"; return 1; }
+}
+
+@test "a LaunchAgent refusal names its reason at the review recheck and at the final removal check" {
+    # The final check printed "final removal check failed" for an artifact a
+    # LaunchAgent started to reference between review and removal.
+    local count
+    count=$(grep -c 'referenced by a LaunchAgent; unload or update the plist, then run mo purge again' "$PROJECT_ROOT/lib/clean/project.sh")
+    [ "$count" -eq 2 ] || { echo "sites: $count"; return 1; }
+    run grep -B2 'final removal check failed; re-run mo purge to review it again' "$PROJECT_ROOT/lib/clean/project.sh"
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"referenced by a LaunchAgent"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge lsof snapshot discards stderr and invalidates previous evidence" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+mode=clean
+run_with_timeout() {
+    printf 'p123\nf3\nn/current\n'
+    if [[ "$mode" == warning ]]; then
+        printf '%s\n' 'lsof: WARNING: incomplete listing' >&2
+    fi
+}
+_PURGE_SINK_LISTING='n/old-cache'
+_PURGE_SINK_LISTING_SECOND="$SECONDS"
+_purge_take_lsof_snapshots
+[[ "$_PURGE_OPEN_SNAPSHOT" == $'p123\nf3\nn/current' ]] || exit 1
+[[ "$_PURGE_SINK_LISTING" == 'n/old-cache' ]] || exit 1
+mode=warning
+_purge_take_lsof_snapshots
+[[ -z "$_PURGE_OPEN_SNAPSHOT" ]] || exit 1
+_PURGE_SINK_LISTING_SECOND=-1
+rc=0
+_purge_open_listing || rc=$?
+[[ "$rc" -eq 2 && -z "$_PURGE_OPEN_LISTING" ]] || exit 1
+[[ -z "$_PURGE_SINK_LISTING" && -z "$_PURGE_SINK_LISTING_SECOND" ]] || exit 1
+SCRIPT
+    [ "$status" -eq 0 ]
+}
+
+@test "LaunchAgent fingerprint tracks chmod changes and tolerates dangling plist symlinks" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+la="$HOME/Library/LaunchAgents"
+mkdir -p "$la"
+printf '<plist/>' > "$la/com.example.test.plist"
+chmod 600 "$la/com.example.test.plist"
+fp1=$(_purge_launch_agent_fingerprint)
+chmod 644 "$la/com.example.test.plist"
+fp2=$(_purge_launch_agent_fingerprint)
+[[ -n "$fp1" && -n "$fp2" && "$fp1" != "$fp2" ]] || exit 1
+
+ln -s "$HOME/nonexistent.plist" "$la/com.example.dangling.plist"
+fp3=$(_purge_launch_agent_fingerprint)
+[[ -n "$fp3" && "$fp3" != "$fp2" ]] || exit 2
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "lake_package_build_dirs rejects manifest names with control characters" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+proj="$HOME/lean-proj"
+mkdir -p "$proj/packages/evil"
+printf '{"packages":[{"name":"evil\\n../escape","dir":"packages/evil"}]}' > "$proj/lake-manifest.json"
+out=$(lake_package_build_dirs "$proj")
+[[ -z "$out" ]] || { echo "unexpected: $out"; exit 1; }
 SCRIPT
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }

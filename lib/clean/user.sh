@@ -110,7 +110,7 @@ clean_trash() {
                 [[ $validate_rc -eq 0 ]] || continue
                 if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
                     local _MOLE_DRY_RUN_TARGET_PREVALIDATED=true
-                    record_dry_run_cleanup_target "$trash_item" "$trash_item_kb" 1 "$trash_size_known" || continue
+                    mole_record_user_sink_dry_run_target "$trash_item" "$trash_item_kb" 1 "$trash_size_known" || continue
                 fi
                 preview_count=$((preview_count + 1))
             done < <(command find "$HOME/.Trash" -mindepth 1 -maxdepth 1 -print0 2> /dev/null || true)
@@ -205,6 +205,60 @@ _user_cache_deno_delete_guard() {
     return 0
 }
 
+# Chromium keeps a profile's live HTTP cache at the same path under
+# ~/Library/Caches as the profile under Application Support (Brave's
+# BraveSoftware/Brave-Browser, Microsoft Edge, Vivaldi, Arc/User Data,
+# Dia/User Data, Chromium), and holds a SingletonLock in its user-data folder
+# while it runs. The live-owner gate in file_ops.sh asks only about reverse-DNS
+# cache names, so for a plain one this walks the cache root and the two levels
+# below it and asks the lock at the same place under Application Support (the
+# one to three levels app_support_path_held_by_singleton reads), listing no
+# Application Support folder. It descends only where the Application Support
+# mirror exists and never through a link, so a large cache such as Yarn's or a
+# folder linked to another volume costs one stat. Returns 0 while a lock names
+# a live pid or cannot be read.
+_user_cache_root_held_by_singleton() {
+    local cache_root="${1%/}"
+    local caches="$HOME/Library/Caches"
+    case "$cache_root" in
+        "$caches"/?*) ;;
+        *) return 1 ;;
+    esac
+    local first="${cache_root#"$caches"/}"
+    [[ "${first%%/*}" != *.* ]] || return 1
+    local support="$HOME/Library/Application Support"
+    local -a lock_level=("$cache_root") lock_next=()
+    local depth folder mirror child
+    for depth in 0 1 2; do
+        lock_next=()
+        for folder in "${lock_level[@]}"; do
+            [[ -d "$folder" && ! -L "$folder" ]] || continue
+            mirror="$support/${folder#"$caches"/}"
+            [[ -d "$mirror" ]] || continue
+            app_support_dir_in_use "$mirror" && return 0
+            [[ $depth -lt 2 ]] || continue
+            for child in "$folder"/*/; do
+                lock_next+=("${child%/}")
+            done
+        done
+        [[ ${#lock_next[@]} -gt 0 ]] || return 1
+        lock_level=("${lock_next[@]}")
+    done
+    return 1
+}
+
+# Delete-time callback for the User app cache sweep: the Deno root check, whose
+# refusal stops the batch, then the browser lock of this root, whose refusal
+# skips only it, so a browser started during the sweep keeps its cache.
+_user_cache_delete_guard() {
+    local candidate="${1:-}"
+    _MOLE_SAFE_CLEAN_SKIP_PATH=""
+    _user_cache_deno_delete_guard "$candidate" || return $?
+    _user_cache_root_held_by_singleton "$candidate" || return 0
+    _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
+    return 1
+}
+
 # Log globs must never enumerate through redirected roots. Bind the directories
 # before enumeration and again after sizing and at the last deletion boundary.
 _user_log_delete_guard() {
@@ -292,8 +346,24 @@ clean_user_essentials() {
             # cleans only after Chrome quits; Android Studio has its own row.
             # Swept whole, it went while Chrome ran and failed every run
             # (seven times in one 2026-10-28 bundle), like Mole Mac's
-            # coveredCachePrefixes.
-            [[ "${user_cache_target##*/}" == "Google" ]] && continue
+            # coveredCachePrefixes. mbx holds a Rust build cache's cargo
+            # shims, scheduler leases and the live target folders checkouts
+            # link into, and evicts to its own size budget; swept whole it
+            # broke builds, so it stays out like Mole Mac's protected root.
+            # Homebrew's api/ holds formula_names.txt and cask_names.txt that
+            # zsh completion rebuilds from (#2110); the Homebrew section runs
+            # `brew cleanup` for downloads, like Mole Mac's downloads-only row.
+            case "${user_cache_target##*/}" in
+                # The Browsers row owns Ardia's Chromium caches. Keep its Sparkle state.
+                Google | mbx | Homebrew | com.ardia.browser) continue ;;
+            esac
+            # Another Chromium browser keeps its live cache in a plain folder
+            # here the way Chrome does under Google; leave it while that
+            # browser runs and sweep it as before once it quits.
+            if _user_cache_root_held_by_singleton "$user_cache_target"; then
+                debug_log "User app cache: kept ${user_cache_target##*/}, its app is running"
+                continue
+            fi
             case "$deno_cache_root" in
                 "$user_cache_target" | "$user_cache_target"/*) continue ;;
             esac
@@ -314,7 +384,7 @@ clean_user_essentials() {
         # sink guard re-asks after every other check, immediately before rm,
         # because safe_remove does real work between the two.
         local _MOLE_SAFE_REMOVE_FINAL_GUARD=_user_cache_deno_delete_guard
-        safe_clean_guarded _user_cache_deno_delete_guard \
+        safe_clean_guarded _user_cache_delete_guard \
             "${user_cache_targets[@]}" "User app cache" || user_cache_rc=$?
         if [[ $user_cache_rc -eq 75 ]]; then
             echo -e "  ${GRAY}${ICON_WARNING}${NC} User app cache · stopped (Deno root changed during cleanup)"
@@ -562,7 +632,7 @@ _clean_mail_downloads() {
                     local remove_rc=1
                     if [[ "$dry_run_mode" == "true" ]]; then
                         if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                            record_dry_run_cleanup_target "$file_path" "$file_size_kb" 1 true || continue
+                            mole_record_user_sink_dry_run_target "$file_path" "$file_size_kb" 1 true || continue
                         fi
                         MOLE_DRY_RUN=1 safe_remove "$file_path" true "$file_size_kb" && remove_rc=0
                     elif _MOLE_SAFE_REMOVE_FINAL_GUARD=_mail_attachment_delete_guard safe_remove \
@@ -794,6 +864,10 @@ is_brave_browser_running() {
     mole_pgrep_any -x "Brave Browser"
 }
 
+is_chromium_running() {
+    mole_pgrep_any -x "Chromium"
+}
+
 _firefox_process_state() {
     mole_pgrep_any -x "Firefox"
 }
@@ -1011,7 +1085,7 @@ clean_edge_updater_old_versions() {
         fi
         if [[ "$DRY_RUN" == "true" ]]; then
             if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                record_dry_run_cleanup_target "$dir" "$size_kb" 1 "$size_known" || continue
+                mole_record_user_sink_dry_run_target "$dir" "$size_kb" 1 "$size_known" || continue
             fi
             total_size=$((total_size + size_kb))
             cleaned_count=$((cleaned_count + 1))
@@ -1068,9 +1142,10 @@ clean_brave_old_versions() {
         is_brave_browser_running "${app_paths[@]}"
 }
 
-# Finder metadata (.DS_Store).
+# Home .DS_Store cleanup. AppleDouble metadata is not removed here; external
+# volumes handle those files separately, gated by PROTECT_FINDER_METADATA.
 clean_finder_metadata() {
-    if [[ "$PROTECT_FINDER_METADATA" == "true" ]]; then
+    if [[ "${PROTECT_DS_STORE:-false}" == "true" ]]; then
         return
     fi
     clean_ds_store_tree "$HOME" "Home directory, .DS_Store"
@@ -1083,7 +1158,7 @@ clean_support_app_data() {
     local crash_reporter_dir="$HOME/Library/Application Support/CrashReporter"
     if [[ -d "$crash_reporter_dir" && ! -L "$crash_reporter_dir" ]]; then
         local crash_reporter_rc=0
-        safe_find_delete "$crash_reporter_dir" "*" "$support_age_days" "f" || crash_reporter_rc=$?
+        safe_find_delete "$crash_reporter_dir" "*" "$support_age_days" "f" "Crash reporter data" || crash_reporter_rc=$?
         if mole_rc_signal "$crash_reporter_rc"; then
             return "$crash_reporter_rc"
         fi
@@ -1439,7 +1514,7 @@ clean_handoff_pasteboard_cache() {
         mole_rc_timeout "$size_rc" && size_known=false
         if [[ "$DRY_RUN" == "true" ]]; then
             if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                record_dry_run_cleanup_target "$item" "$item_kb" 1 "$size_known" || continue
+                mole_record_user_sink_dry_run_target "$item" "$item_kb" 1 "$size_known" || continue
             fi
             cleaned_count=$((cleaned_count + 1))
             total_kb=$((total_kb + item_kb))
@@ -1734,7 +1809,7 @@ clean_group_container_caches() {
                         # SQLite guards have all run after sizing. Avoid only
                         # repeating that complete eligibility pass.
                         local _MOLE_DRY_RUN_TARGET_PREVALIDATED=true
-                        record_dry_run_cleanup_target \
+                        mole_record_user_sink_dry_run_target \
                             "$item" "$item_size" 1 "$candidate_size_known" || action_rc=$?
                     fi
                 else
@@ -1981,9 +2056,8 @@ clean_external_volume_target() {
         -o -path "$volume_pattern/.DocumentRevisions-V100"
         -o -path "$volume_pattern/.AppInstallationStaging" \) -prune -o
     )
-    if [[ "$PROTECT_FINDER_METADATA" == "true" ]]; then
-        # The whitelist row protects Finder metadata as a whole, so no
-        # AppleDouble file is a candidate while it is active.
+    if [[ "${PROTECT_FINDER_METADATA:-false}" == "true" ]]; then
+        # The Finder metadata whitelist row keeps AppleDouble `._*` files.
         : > "$metadata_scan_file" || true
     else
         run_with_timeout "$metadata_scan_timeout" find -P "$volume" "${metadata_exclusions[@]}" \
@@ -2042,7 +2116,7 @@ clean_external_volume_target() {
                 continue
             fi
             if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                record_dry_run_cleanup_target "$target_path" "$size_kb" 1 true || continue
+                mole_record_user_sink_dry_run_target "$target_path" "$size_kb" 1 true || continue
             fi
             found_any=true
             cleaned_count=$((cleaned_count + 1))
@@ -2055,7 +2129,7 @@ clean_external_volume_target() {
         fi
     done
 
-    if [[ "$PROTECT_FINDER_METADATA" != "true" ]]; then
+    if [[ "${PROTECT_DS_STORE:-false}" != "true" ]]; then
         local finder_rc=0
         clean_ds_store_tree "$volume" "${volume_name} volume, .DS_Store" \
             "$metadata_scan_errors" "${metadata_exclusions[@]}" || finder_rc=$?
@@ -2096,7 +2170,7 @@ clean_external_volume_target() {
                 continue
             fi
             if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                record_dry_run_cleanup_target "$metadata_file" "$size_kb" 1 "$metadata_size_known" || continue
+                mole_record_user_sink_dry_run_target "$metadata_file" "$size_kb" 1 "$metadata_size_known" || continue
             fi
             found_any=true
             cleaned_count=$((cleaned_count + 1))
@@ -2126,6 +2200,51 @@ clean_external_volume_target() {
     fi
 
     return 0
+}
+
+# A profile can be redirected after discovery. Check the physical parent
+# again when the shared guard binds the item and at the final removal.
+_ardia_cache_path_is_physical() {
+    local target="$1"
+    local physical_home="" physical_target=""
+    physical_home=$(cd -P "$HOME" 2> /dev/null && pwd -P) || return 1
+    physical_target=$(cd -P "$target" 2> /dev/null && pwd -P) || return 1
+    local expected="${physical_home%/}${target#"${HOME%/}"}"
+    [[ "$physical_target" == "$expected" ]]
+}
+
+_ardia_cache_owner_state() {
+    local item="${_MOLE_DEV_GUARDED_PATH:-}"
+    if [[ -n "$item" ]]; then
+        local parent="${item%/*}"
+        _ardia_cache_path_is_physical "$parent" || return 2
+    fi
+    mole_pgrep_any -x "Ardia" -f '/Ardia[.]app/'
+}
+
+# The Ardia 0.2.49 layout in #2125 splits Chromium's caches across two
+# roots. Service Worker storage can hold sites' offline data.
+_clean_ardia_browser_caches() {
+    local cache="$HOME/Library/Caches/com.ardia.browser/Chromium"
+    local support="$HOME/Library/Application Support/com.ardia.browser/Chromium"
+    [[ -d "$cache" || -d "$support" ]] || return 0
+
+    local leaf
+    local -a targets=()
+    for leaf in \
+        "$cache"/{Default,Profile\ *}/{Cache,Code\ Cache} \
+        "$support"/{Default,Profile\ *}/{GPUCache,DawnGraphiteCache,DawnWebGPUCache} \
+        "$support"/{GraphiteDawnCache,component_crx_cache,extensions_crx_cache}; do
+        [[ -d "$leaf" ]] || continue
+        _ardia_cache_path_is_physical "$leaf" || continue
+        targets+=("$leaf"/*)
+    done
+    [[ ${#targets[@]} -gt 0 ]] || return 0
+    local _MOLE_DEV_PROCESS_GUARD_UNKNOWN_REASON="process or cache path state unknown"
+    local rc=0
+    _dev_safe_clean_process_guarded _ardia_cache_owner_state "Ardia" "Ardia cache" \
+        "${targets[@]}" "Ardia cache" || rc=$?
+    [[ $rc -le 1 ]] || return "$rc"
 }
 
 # Browser caches (Safari/Chrome/Edge/Firefox).
@@ -2186,8 +2305,17 @@ clean_browsers() {
     done
     safe_clean ~/Library/Application\ Support/Google/GoogleUpdater/crx_cache/* "GoogleUpdater CRX cache"
     safe_clean ~/Library/Application\ Support/Google/GoogleUpdater/*.old "GoogleUpdater old files"
-    safe_clean ~/Library/Caches/Chromium/* "Chromium cache"
+    # Chromium's Caches root holds its live HTTP disk cache like Chrome's.
+    if mole_cleanup_targets_exist "$HOME/Library/Caches/Chromium"/*; then
+        if mole_clean_process_guard is_chromium_running "Chromium started"; then
+            _user_safe_clean_process_guarded is_chromium_running "Chromium" "Chromium cache" \
+                ~/Library/Caches/Chromium/* "Chromium cache" || true
+        else
+            mole_report_guard_stop "Chromium cache" mole_defer_cleanup_family "Chromium"
+        fi
+    fi
     safe_clean ~/Library/Caches/com.microsoft.edgemac/* "Edge cache"
+    _clean_ardia_browser_caches || return $?
     # Arc Browser.
     if [[ -d ~/Library/Application\ Support/Arc ]]; then
         safe_clean ~/Library/Caches/company.thebrowser.Browser/* "Arc cache"
@@ -2390,6 +2518,18 @@ clean_browsers() {
 }
 
 # Cloud storage caches.
+_baidu_netdisk_code_cache_process_state() {
+    # The shared process guard passes the candidate here at preview and deletion.
+    # A linked directory could redirect the cleanup outside Baidu's sandbox.
+    local ancestor="${_MOLE_DEV_GUARDED_PATH:-}"
+    [[ -d "$ancestor" ]] || return 2
+    while [[ "$ancestor" != "$HOME" ]]; do
+        [[ "$ancestor" == "$HOME/"* && ! -L "$ancestor" ]] || return 2
+        ancestor="${ancestor%/*}"
+    done
+    mole_pgrep_any -x "BaiduNetdisk" -f '/BaiduNetdisk[.]app/Contents/'
+}
+
 clean_cloud_storage() {
     if [[ "${MO_DEBUG:-0}" == "1" ]]; then
         echo "[DEBUG] Cleaning cloud storage caches..." >&2
@@ -2428,6 +2568,17 @@ clean_cloud_storage() {
         note_activity
     fi
     safe_clean ~/Library/Caches/com.baidu.netdisk "Baidu Netdisk cache"
+    local baidu_code="$HOME/Library/Containers/com.baidu.netdisk/Data/Library/Application Support/baidunetdisk/Code Cache"
+    if has_full_disk_access && [[ -d "$baidu_code/js" || -d "$baidu_code/wasm" ]]; then
+        local _MOLE_DEV_PROCESS_GUARD_UNKNOWN_REASON="process or cache path state unknown"
+        # Chromium-generated JavaScript and WebAssembly only. Keep downloads,
+        # session storage, IndexedDB and other app data outside these leaves.
+        local baidu_rc=0
+        _dev_safe_clean_process_guarded _baidu_netdisk_code_cache_process_state \
+            "Baidu Netdisk" "Baidu Netdisk code cache" \
+            "$baidu_code/js" "$baidu_code/wasm" "Baidu Netdisk code cache" || baidu_rc=$?
+        [[ $baidu_rc -le 1 ]] || return "$baidu_rc"
+    fi
     safe_clean ~/Library/Caches/com.alibaba.teambitiondisk "Alibaba Cloud cache"
     safe_clean ~/Library/Caches/com.box.desktop "Box cache"
     local onedrive_state=0
@@ -2586,6 +2737,10 @@ clean_tart_caches() {
         return 0
     fi
 
+    # The prune already ran, so log it before a signal during the recount
+    # stops the run.
+    log_operation "${MOLE_CURRENT_COMMAND:-clean}" "REMOVED" "$cache_root" "owner command: Tart caches"
+
     local reclaimed_kb=0
     local reclaimed_known=false
     local post_rc=0
@@ -2698,24 +2853,6 @@ app_support_dir_has_regenerable_cache_markers() {
     return 1
 }
 
-# Chromium and Electron apps hold <userData>/SingletonLock, a link to
-# "<host>-<pid>", while they run and remove it when they quit, so a live pid
-# means the Code Cache and GPUCache beside it are in use (Docker Desktop,
-# VS Code, T3 Code). Returns 0 while the app runs or the lock cannot be read,
-# 1 when there is no lock or its pid is gone.
-app_support_dir_in_use() {
-    local lock="$1/SingletonLock"
-    [[ -L "$lock" ]] || return 1
-    local target="" pid=""
-    target=$(readlink "$lock" 2> /dev/null) || return 0
-    pid="${target##*-}"
-    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]] || return 0
-    kill -0 "$pid" 2> /dev/null && return 0
-    # kill -0 also fails for a live process another user owns.
-    ps -p "$pid" > /dev/null 2>&1 && return 0
-    return 1
-}
-
 # Application Support logs/caches.
 clean_application_support_logs() {
     if [[ ! -d "$HOME/Library/Application Support" ]] || ! ls "$HOME/Library/Application Support" > /dev/null 2>&1; then
@@ -2819,7 +2956,7 @@ clean_application_support_logs() {
                     start_section_spinner "Scanning Application Support... $app_count/$total_apps [$app_label, bulk clean]"
                     if [[ "$DRY_RUN" == "true" ]]; then
                         if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                            record_dry_run_cleanup_target "$candidate" 0 1 false || continue
+                            mole_record_user_sink_dry_run_target "$candidate" 0 1 false || continue
                         fi
                     else
                         # Remove entire candidate directory in one go
@@ -2856,7 +2993,7 @@ clean_application_support_logs() {
                         fi
                     fi
                     if [[ "$DRY_RUN" == "true" ]] && declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                        record_dry_run_cleanup_target "$item" "$item_size_kb" 1 "$item_size_known" || continue
+                        mole_record_user_sink_dry_run_target "$item" "$item_size_kb" 1 "$item_size_known" || continue
                     fi
                     if [[ "$item_size_known" == "true" ]]; then
                         candidate_size_bytes=$((candidate_size_bytes + item_size_bytes))
@@ -2914,7 +3051,7 @@ clean_application_support_logs() {
                     start_section_spinner "Scanning Application Support... group [$container_label, bulk clean]"
                     if [[ "$DRY_RUN" == "true" ]]; then
                         if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                            record_dry_run_cleanup_target "$candidate" 0 1 false || continue
+                            mole_record_user_sink_dry_run_target "$candidate" 0 1 false || continue
                         fi
                     else
                         safe_remove "$candidate" true > /dev/null 2>&1 || true
@@ -2947,7 +3084,7 @@ clean_application_support_logs() {
                         fi
                     fi
                     if [[ "$DRY_RUN" == "true" ]] && declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                        record_dry_run_cleanup_target "$item" "$item_size_kb" 1 "$item_size_known" || continue
+                        mole_record_user_sink_dry_run_target "$item" "$item_size_kb" 1 "$item_size_known" || continue
                     fi
                     if [[ "$item_size_known" == "true" ]]; then
                         candidate_size_bytes=$((candidate_size_bytes + item_size_bytes))
@@ -3092,7 +3229,7 @@ clean_cached_device_firmware() {
             [[ $guard_rc -eq 0 ]] || return 0
             if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
                 local record_rc=0
-                record_dry_run_cleanup_target "$ipsw" "$size_kb" 1 "$size_known" || record_rc=$?
+                mole_record_user_sink_dry_run_target "$ipsw" "$size_kb" 1 "$size_known" || record_rc=$?
                 if mole_rc_timeout_or_signal "$record_rc"; then
                     _mole_record_clean_cancellation "$record_rc"
                     return "$record_rc"
@@ -3184,8 +3321,256 @@ jetbrains_stale_version_dirs() {
         '
 }
 
+# Where the system-wide JetBrains IDEs live; tests point it at a fixture.
+_JETBRAINS_SYSTEM_APP_ROOT="/Applications"
+
+# Print the data directory name (GoLand2025.2) of each JetBrains IDE installed
+# where IDEs and Toolbox put them: /Applications and ~/Applications, one
+# folder deep, and Toolbox 1.x's apps/<product>/ch-*/<build>/. Every current
+# IDE writes it to Contents/Resources/product-info.json as dataDirectoryName,
+# the folder it uses under ~/Library/Caches/JetBrains. An IDE without that
+# file (Contents/bin/idea.properties marks one) names it in Info.plist as
+# JVMOptions.Properties["idea.paths.selector"], as IDEs before 2020 did.
+# Fails when one cannot be read, so an unreadable IDE is never taken for an
+# absent one; a name that is not <Product><YYYY.N> names no versioned folder
+# and is skipped.
+jetbrains_installed_selectors() {
+    local toolbox_apps="$HOME/Library/Application Support/JetBrains/Toolbox/apps"
+    local app info selector rc
+    for app in "$_JETBRAINS_SYSTEM_APP_ROOT"/*.app "$_JETBRAINS_SYSTEM_APP_ROOT"/*/*.app \
+        "$HOME/Applications"/*.app "$HOME/Applications"/*/*.app \
+        "$toolbox_apps"/*/ch-*/*/*.app; do
+        info="$app/Contents/Resources/product-info.json"
+        rc=0
+        if [[ -f "$info" ]]; then
+            selector=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+                /usr/bin/plutil -extract dataDirectoryName raw -o - "$info" 2> /dev/null) || rc=$?
+        elif [[ -f "$app/Contents/bin/idea.properties" ]]; then
+            selector=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" /usr/libexec/PlistBuddy \
+                -c 'Print :JVMOptions:Properties:idea.paths.selector' "$app/Contents/Info.plist" 2> /dev/null) || rc=$?
+        else
+            continue
+        fi
+        mole_rc_signal "$rc" && return "$rc"
+        [[ $rc -eq 0 ]] || return 1
+        [[ "$selector" =~ ^[A-Za-z][A-Za-z0-9]*[0-9]{4}\.[0-9]+$ ]] || continue
+        printf '%s\n' "$selector"
+    done
+    return 0
+}
+
+# List the versioned folders in a JetBrains cache root (GoLand2020.3) that no
+# installed IDE names: the caches of a removed IDE, or of the version before
+# an upgrade. Fails when the installed IDEs cannot all be read.
+jetbrains_unused_cache_dirs() {
+    local caches="$1" installed="" rc=0 dir name
+    [[ -d "$caches" && ! -L "$caches" ]] || return 0
+    installed=$(jetbrains_installed_selectors) || rc=$?
+    [[ $rc -eq 0 ]] || return "$rc"
+    for dir in "$caches"/*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        name="${dir##*/}"
+        [[ "$name" =~ ^[A-Za-z][A-Za-z0-9]*[0-9]{4}\.[0-9]+$ ]] || continue
+        # APFS ignores case, so a folder an IDE names in other case is its own.
+        grep -Fxiq -- "$name" <<< "$installed" && continue
+        printf '%s\n' "$name"
+    done
+    return 0
+}
+
+# The JetBrains products that kept per-version folders straight in ~/Library
+# before 2020.1, as their folder names spell them.
+_JETBRAINS_LEGACY_PRODUCTS="IntelliJIdea|IdeaIC|IdeaIE|PyCharm|PyCharmCE|PyCharmEdu|WebStorm|PhpStorm|GoLand|CLion|RubyMine|DataGrip|AppCode|Rider"
+
+# List the folders in $1 (~/Library/Application Support) where a JetBrains IDE
+# from 2019 or earlier kept its plugins (GoLand2019.3) and that no installed
+# IDE names. 2020.1 moved everything under JetBrains/, so no current IDE reads
+# them. Only a review row reads this list: an IDE outside the folders
+# jetbrains_installed_selectors searches, such as one on an external disk or in
+# a custom Toolbox location, still uses its folder, and plugin builds for those
+# versions may no longer download. Fails when the installed IDEs cannot all be
+# read.
+jetbrains_legacy_plugin_dirs() {
+    local support="$1" installed="" rc=0 dir name
+    [[ -d "$support" && ! -L "$support" ]] || return 0
+    local -a candidates=()
+    for dir in "$support"/*20[01][0-9].[0-9]*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        name="${dir##*/}"
+        [[ "$name" =~ ^($_JETBRAINS_LEGACY_PRODUCTS)20[01][0-9]\.[0-9]+$ ]] || continue
+        candidates+=("$name")
+    done
+    [[ ${#candidates[@]} -gt 0 ]] || return 0
+    installed=$(jetbrains_installed_selectors) || rc=$?
+    [[ $rc -eq 0 ]] || return "$rc"
+    for name in "${candidates[@]}"; do
+        # APFS ignores case, so a folder an IDE names in other case is its own.
+        grep -Fxiq -- "$name" <<< "$installed" && continue
+        printf '%s\n' "$name"
+    done
+    return 0
+}
+
+# A basic ("...", with only \" and \\ escapes) or literal ('...') TOML key, as
+# Codex writes `[projects."<path>"]`; anything else prints nothing.
+_mole_toml_quoted_key() {
+    local key="$1" quote inner result="" ch escaping=false i
+    [[ ${#key} -ge 2 ]] || return 1
+    quote="${key:0:1}"
+    [[ ("$quote" == '"' || "$quote" == "'") && "${key: -1}" == "$quote" ]] || return 1
+    inner="${key:1:${#key}-2}"
+    if [[ "$quote" == "'" ]]; then
+        [[ "$inner" != *"'"* ]] || return 1
+        printf '%s\n' "$inner"
+        return 0
+    fi
+    for ((i = 0; i < ${#inner}; i++)); do
+        ch="${inner:i:1}"
+        if [[ "$escaping" == "true" ]]; then
+            [[ "$ch" == '"' || "$ch" == "\\" ]] || return 1
+            result+="$ch"
+            escaping=false
+        elif [[ "$ch" == "\\" ]]; then
+            escaping=true
+        elif [[ "$ch" == '"' ]]; then
+            return 1
+        else
+            result+="$ch"
+        fi
+    done
+    [[ "$escaping" == "false" ]] || return 1
+    printf '%s\n' "$result"
+}
+
+# The project folders Claude Code (`projects` in ~/.claude.json) and Codex (the
+# `[projects."<path>"]` tables of ~/.codex/config.toml and every thread's cwd
+# in its newest state_N.sqlite) record for themselves, one per line. Read only
+# to find repositories whose own worktree containers sit outside the project
+# roots (Mole Mac 3354e06a7, maintainer 2026-11-25). plutil and sqlite3 ship
+# with macOS, so no developer-tools prompt; an unreadable source adds nothing.
+mole_agent_recorded_project_folders() {
+    local state="$HOME/.claude.json" config="$HOME/.codex/config.toml" size line key
+    if [[ -f "$state" && ! -L "$state" ]]; then
+        size=$(/usr/bin/stat -f %z "$state" 2> /dev/null || echo 0)
+        if [[ "$size" =~ ^[0-9]+$ && "$size" -le 32000000 ]]; then
+            run_with_timeout "$MOLE_TIMEOUT_MEDIUM_PROBE_SEC" /usr/bin/plutil -extract projects raw -o - "$state" 2> /dev/null || true
+        fi
+    fi
+    if [[ -f "$config" && ! -L "$config" ]]; then
+        size=$(/usr/bin/stat -f %z "$config" 2> /dev/null || echo 0)
+        if [[ "$size" =~ ^[0-9]+$ && "$size" -le 1000000 ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                line="${line#"${line%%[![:space:]]*}"}"
+                line="${line%"${line##*[![:space:]]}"}"
+                [[ "$line" == "[projects."*"]" && "$line" != *"]]" ]] || continue
+                key="${line#\[projects.}"
+                _mole_toml_quoted_key "${key%\]}" || true
+            done < "$config"
+        fi
+    fi
+    local db="" candidate number best=-1
+    for candidate in "$HOME"/.codex/state_*.sqlite; do
+        [[ -f "$candidate" && ! -L "$candidate" ]] || continue
+        number="${candidate##*/state_}"
+        number="${number%.sqlite}"
+        [[ "$number" =~ ^[0-9]+$ ]] || continue
+        if ((10#$number > best)); then
+            best=$((10#$number))
+            db="$candidate"
+        fi
+    done
+    if [[ -n "$db" && -x /usr/bin/sqlite3 ]]; then
+        run_with_timeout "$MOLE_TIMEOUT_MEDIUM_PROBE_SEC" /usr/bin/sqlite3 -readonly "$db" "SELECT DISTINCT cwd FROM threads" 2> /dev/null || true
+    fi
+}
+
+# The main checkouts holding the recorded folders, one per line, each spelled as
+# on disk. Only folders under home count, never ~/Library, a first-level dot
+# folder, Desktop, Documents or Downloads (looking there raises a privacy prompt
+# without Full Disk Access, and the first two may sync to iCloud), anything below
+# a mount point inside home (a lost network share blocks the first lstat), or a
+# path with a link in it, so a link into Documents is never followed. A folder
+# inside an agent worktree counts as its repository's; one whose nearest .git is
+# a file (a worktree or submodule) has no main checkout here.
+mole_agent_recorded_repositories() {
+    local base="$HOME/" line raw path below cur repository considered=0 steps physical_home
+    local -a mounts=() seen=()
+    # pwd -P below spells a checkout through any link in HOME itself.
+    physical_home=$(cd "$HOME" 2> /dev/null && /bin/pwd -P) || physical_home="${base%/}"
+    while IFS= read -r line; do
+        line="${line#* on }"
+        line="${line% (*}"
+        [[ "$line" == "$base"* ]] && mounts+=("$line")
+    done < <(/sbin/mount 2> /dev/null)
+
+    _mole_agent_record_allowed() {
+        local candidate="$1" first mount prefix rest part
+        [[ "$candidate" == "$base"* ]] || return 1
+        rest="${candidate#"$base"}"
+        first="${rest%%/*}"
+        [[ -n "$first" && "$first" != .* ]] || return 1
+        case "$(printf '%s' "$first" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+            library | desktop | documents | downloads) return 1 ;;
+        esac
+        for mount in "${mounts[@]+"${mounts[@]}"}"; do
+            [[ "$candidate" == "$mount" || "$candidate" == "$mount/"* ]] && return 1
+        done
+        prefix="${base%/}"
+        while [[ -n "$rest" ]]; do
+            part="${rest%%/*}"
+            [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+            prefix="$prefix/$part"
+            [[ ! -L "$prefix" ]] || return 1
+        done
+        return 0
+    }
+
+    while IFS= read -r raw; do
+        [[ $considered -lt 4000 ]] || break
+        [[ "$raw" == "$base"* && "/$raw/" != *"/./"* && "/$raw/" != *"/../"* ]] || continue
+        path=$(printf '%s' "$raw" | tr -s '/')
+        path="${path%/}"
+        # Cut at a worktree container below HOME only: HOME's own path may
+        # hold one, as a checkout's test HOME does.
+        below="${path#"$base"}"
+        below="${below%%/.claude/worktrees/*}"
+        below="${below%%/.codex/worktrees/*}"
+        path="$base$below"
+        _mole_agent_record_allowed "$path" || continue
+        considered=$((considered + 1))
+        cur="$path"
+        repository=""
+        for ((steps = 0; steps < 16; steps++)); do
+            [[ "$cur" == "$base"* ]] || break
+            if [[ -L "$cur/.git" ]]; then
+                break
+            elif [[ -d "$cur/.git" ]]; then
+                repository="$cur"
+                break
+            elif [[ -e "$cur/.git" ]]; then
+                break
+            fi
+            cur="${cur%/*}"
+        done
+        [[ -n "$repository" ]] || continue
+        repository=$(cd "$repository" 2> /dev/null && /bin/pwd -P) || continue
+        [[ "$repository" == "$physical_home/"* ]] && repository="$base${repository#"$physical_home/"}"
+        _mole_agent_record_allowed "$repository" || continue
+        local known=false entry
+        for entry in "${seen[@]+"${seen[@]}"}"; do
+            [[ "$entry" == "$repository" ]] && known=true && break
+        done
+        [[ "$known" == "false" ]] || continue
+        seen+=("$repository")
+        printf '%s\n' "$repository"
+    done < <(mole_agent_recorded_project_folders)
+    unset -f _mole_agent_record_allowed
+}
+
 # List every agent worktree container once, NUL-separated: the fixed Codex and
-# T3 Code containers first, then each `.claude/worktrees` under the project roots.
+# T3 Code containers first, then each `.claude/worktrees` under the project roots,
+# then the `.claude/worktrees` and `.codex/worktrees` of every repository Claude
+# Code and Codex record as a project. Containers are told apart by identity.
 agent_worktree_containers() {
     local -a roots=(
         "$HOME/code" "$HOME/Code" "$HOME/dev" "$HOME/Projects"
@@ -3193,11 +3578,21 @@ agent_worktree_containers() {
         "$HOME/Development" "$HOME/Developer" "$HOME/www" "$HOME/src"
     )
     local container
+    local -a printed_ids=()
+    _mole_print_container_once() {
+        local id seen_id
+        id=$(/usr/bin/stat -f '%d:%i' "$1" 2> /dev/null) || return 0
+        for seen_id in "${printed_ids[@]+"${printed_ids[@]}"}"; do
+            [[ "$seen_id" == "$id" ]] && return 0
+        done
+        printed_ids+=("$id")
+        printf '%s\0' "$1"
+    }
     # The Codex and T3 Code apps keep every worktree under one fixed container
     # outside any project root, so the find below never reaches them.
     for container in "$HOME/.codex/worktrees" "$HOME/.t3/worktrees"; do
         if [[ -d "$container" && ! -L "$container" ]]; then
-            printf '%s\0' "$container"
+            _mole_print_container_once "$container"
         fi
     done
 
@@ -3229,9 +3624,22 @@ agent_worktree_containers() {
             done
             [[ "$already_scanned" == "false" ]] || continue
             listed_containers+=("$container")
-            printf '%s\0' "$container"
+            _mole_print_container_once "$container"
         done < <(run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" command find "$physical_root" -maxdepth 6 -type d -path "*/.claude/worktrees" -prune -print0 2> /dev/null)
     done
+
+    # Repositories outside every root: a user's two clean worktrees held 2.5 GB
+    # in one (Mole Mac diagnose 20261122-195231). Only real folders count, so a
+    # .claude linked into Documents or iCloud Drive is not listed through it.
+    local repository name
+    while IFS= read -r repository; do
+        for name in .claude .codex; do
+            container="$repository/$name/worktrees"
+            [[ -d "$repository/$name" && ! -L "$repository/$name" && -d "$container" && ! -L "$container" ]] || continue
+            _mole_print_container_once "$container"
+        done
+    done < <(mole_agent_recorded_repositories)
+    unset -f _mole_print_container_once
 }
 
 # AI coding agents create full checkouts that accumulate silently: Claude Code
@@ -3333,6 +3741,23 @@ docker_df_review_segment() {
 # instead of adding up; rows still print one by one in their usual order.
 # The report takes a row's result from here when it was queued and measures
 # inline otherwise, so a row missing from this list is only slower.
+# Include old generations alongside the owner-resolved store. The Library
+# default can exist without any installed binary resolving to it.
+_mole_pnpm_review_paths() {
+    local path identity
+    local -a seen=()
+    for path in "$HOME/Library/pnpm/store" "${_MOLE_PNPM_STORE_PATHS[@]+"${_MOLE_PNPM_STORE_PATHS[@]}"}"; do
+        [[ "${path##*/}" =~ ^v[0-9]+$ ]] && path="${path%/*}"
+        [[ "$path" != "/" && -d "$path" && ! -L "$path" ]] || continue
+        identity=$(mole_path_identity "$path")
+        if [[ ${#seen[@]} -gt 0 ]] && mole_identity_in_list "$identity" "${seen[@]}"; then
+            continue
+        fi
+        seen+=("$identity")
+        printf '%s\n' "$path"
+    done
+}
+
 _large_prefetch_queue_rows() {
     local android_avd_root="$HOME/.android/avd"
     [[ "${ANDROID_AVD_HOME:-}" == /* ]] && android_avd_root="$ANDROID_AVD_HOME"
@@ -3371,7 +3796,6 @@ _large_prefetch_queue_rows() {
         "$HOME/.ivy2/cache" \
         "$HOME/.nuget/packages" \
         "$deno_module_cache" \
-        "$HOME/Library/pnpm/store" \
         "$HOME/.conda/pkgs" \
         "$HOME/anaconda3/pkgs" \
         "$HOME/.gradle/caches" \
@@ -3383,6 +3807,7 @@ _large_prefetch_queue_rows() {
         [[ -d "$path" && ! -L "$path" ]] || continue
         printf '%s\n' "$path"
     done
+    _mole_pnpm_review_paths
 }
 
 # Measure the queued rows before the report runs, at most four at a time,
@@ -3722,6 +4147,30 @@ _check_large_file_candidates_body() {
         }
     }
 
+    # One row for the JetBrains folders in $2 that $3 lists (folders no
+    # installed IDE names), sized together and listed by name. A folder whose
+    # size cannot be read is left out of both. Returns nonzero only for a signal.
+    _report_large_unused_jetbrains_dirs() {
+        local label="$1" caches="$2" lister="$3" listing="" list_rc=0
+        listing=$("$lister" "$caches") || list_rc=$?
+        mole_rc_signal "$list_rc" && return "$list_rc"
+        [[ $list_rc -eq 0 && -n "$listing" ]] || return 0
+        local name size_kb="" size_rc=0 total_kb=0
+        local -a names=()
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            size_rc=0
+            size_kb=$(_large_candidate_size_kb "$caches/$name") || size_rc=$?
+            [[ $size_rc -lt 128 ]] || return "$size_rc"
+            [[ $size_rc -eq 0 ]] || continue
+            total_kb=$((total_kb + size_kb))
+            names+=("$name")
+        done <<< "$listing"
+        [[ ${#names[@]} -gt 0 && $total_kb -ge $threshold_kb ]] || return 0
+        _report_large_review_row "$label" \
+            "$(bytes_to_human "$((total_kb * 1024))")" "$caches" "$(mole_join_names "${names[@]}")"
+    }
+
     # The du probes below (Mail, backups, package stores) take seconds in
     # total; keep loading feedback on screen between rows.
     start_section_spinner "Scanning large files..."
@@ -3863,7 +4312,10 @@ _check_large_file_candidates_body() {
     if deno_module_cache=$(mole_deno_cache_root 2> /dev/null); then
         _report_large_or_stop "Deno module cache" "$deno_module_cache" || return $?
     fi
-    _report_large_or_stop "pnpm store" "$HOME/Library/pnpm/store" "" stores || return $?
+    local pnpm_store
+    while IFS= read -r pnpm_store; do
+        _report_large_or_stop "pnpm store" "$pnpm_store" "" stores || return $?
+    done < <(_mole_pnpm_review_paths)
     _report_large_or_stop "Conda packages" "$HOME/.conda/pkgs" || return $?
     _report_large_or_stop "Anaconda packages" "$HOME/anaconda3/pkgs" || return $?
     # ~/.gradle/caches holds modules-2, the dependency store builds resolve
@@ -3949,12 +4401,29 @@ _check_large_file_candidates_body() {
         _report_large_or_stop "JetBrains old version data" "$jetbrains_support/$jb_stale" || return $?
     done < <(jetbrains_stale_version_dirs "$jetbrains_support")
 
+    # Cache folders no installed IDE uses add up across IDEs and versions, so
+    # they share one row. The default whitelist keeps every JetBrains cache
+    # out of cleanup, since a live IDE re-indexes without it; this row only
+    # names the ones nothing reads. Unknown installed IDEs show no row.
+    # The plugin folders of IDEs from 2019 and earlier get the same row: only
+    # a review, since an IDE Mole cannot find may still use its folder.
+    local jb_unused_rc=0
+    _report_large_unused_jetbrains_dirs "Unused JetBrains caches" \
+        "$HOME/Library/Caches/JetBrains" jetbrains_unused_cache_dirs || jb_unused_rc=$?
+    [[ $jb_unused_rc -ne 0 ]] || _report_large_unused_jetbrains_dirs "Old JetBrains plugins" \
+        "$HOME/Library/Application Support" jetbrains_legacy_plugin_dirs || jb_unused_rc=$?
+    if [[ $jb_unused_rc -ne 0 ]]; then
+        _mole_record_clean_cancellation "$jb_unused_rc"
+        stop_section_spinner
+        return "$jb_unused_rc"
+    fi
+
     _large_prefetch_worktree_wait
     report_agent_worktree_candidates "$_lp_worktree_listing"
 
     stop_section_spinner
 
-    unset -f _large_candidate_size_kb _large_dir_newest_date _report_large_review_dir _report_large_review_row _report_large_or_stop
+    unset -f _report_large_unused_jetbrains_dirs _large_candidate_size_kb _large_dir_newest_date _report_large_review_dir _report_large_review_row _report_large_or_stop
 
     # Only mark activity when something was reported so an empty section can
     # collapse instead of printing a reassurance row.

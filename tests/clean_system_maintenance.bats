@@ -403,6 +403,66 @@ EOF
     [[ "$output" == *"SUCCESS:Stale wallpaper downloads"* ]] || return 1
 }
 
+@test "clean_deep_system adds the rows its privileged sweeps print to the run totals (#2092)" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/system.sh"
+
+IDLE_DIR="/private/var/folders/zz/abcdef/T/com.apple.idleassetsd"
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    if [[ "$1" == "find" && "$2" == "/private/var/folders" ]]; then
+        printf '%s\0' "$IDLE_DIR"
+    fi
+    return 0
+}
+safe_sudo_find_delete() {
+    MOLE_SAFE_SUDO_FIND_DELETE_COUNT=0
+    MOLE_SAFE_SUDO_FIND_DELETE_KB=0
+    case "$1|$2" in
+        "/Library/Caches|*.cache") MOLE_SAFE_SUDO_FIND_DELETE_COUNT=4 MOLE_SAFE_SUDO_FIND_DELETE_KB=40 ;;
+        "/Library/Logs/DiagnosticReports|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=5 MOLE_SAFE_SUDO_FIND_DELETE_KB=50 ;;
+        "/Library/Logs/Adobe|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=1 MOLE_SAFE_SUDO_FIND_DELETE_KB=10 ;;
+        "/Library/Logs/CreativeCloud|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=2 MOLE_SAFE_SUDO_FIND_DELETE_KB=20 ;;
+        "/Library/Logs|adobegc.log") MOLE_SAFE_SUDO_FIND_DELETE_COUNT=1 MOLE_SAFE_SUDO_FIND_DELETE_KB=1 ;;
+        "/private/var/db/powerlog|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=6 MOLE_SAFE_SUDO_FIND_DELETE_KB=600 ;;
+        "/private/var/log|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=3 MOLE_SAFE_SUDO_FIND_DELETE_KB=300 ;;
+        "$IDLE_DIR|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=2 MOLE_SAFE_SUDO_FIND_DELETE_KB=2097152 ;;
+        "/private/var/db/diagnostics|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=2 MOLE_SAFE_SUDO_FIND_DELETE_KB=2048 ;;
+        "/private/var/db/DiagnosticPipeline|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=1 MOLE_SAFE_SUDO_FIND_DELETE_KB=100 ;;
+        */MemoryLimitViolations"|"*) MOLE_SAFE_SUDO_FIND_DELETE_COUNT=1 MOLE_SAFE_SUDO_FIND_DELETE_KB=64 ;;
+    esac
+    return 0
+}
+safe_sudo_remove() { return 1; }
+show_large_active_powerlog_notice() { :; }
+log_success() { echo "SUCCESS:$1"; }
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+get_file_mtime() { echo 0; }
+get_path_size_kb() { echo 0; }
+find() { return 0; }
+mock_run_with_timeout_skipping_var_folders
+
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_deep_system
+printf 'TOTALS=%s:%s:%s\n' "$files_cleaned" "$total_size_cleaned" "$total_items"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local row
+    for row in "System caches" "System crash reports" "System logs" "Third-party system logs" \
+        "Stale wallpaper downloads" "System diagnostic logs" "Power logs" "Memory exception reports"; do
+        [[ "$output" == *"SUCCESS:$row"* ]] || { echo "MISSING:$row"; return 1; }
+    done
+    # Eight rows: 4 + 5 + 3 + (1 + 2 + 1) + 2 + (2 + 1) + 6 + 1 = 28 files and
+    # 40 + 50 + 300 + (10 + 20 + 1) + 2097152 + (2048 + 100) + 600 + 64 = 2100385 KB.
+    [[ "$output" == *"TOTALS=28:2100385:8"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_deep_system does not report idleassetsd success when no stale download exists (#1253)" {
     run /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -836,6 +896,50 @@ EOF
         { echo "the unparsed line was not logged"; echo "$output"; return 1; }
 }
 
+@test "time_machine_volume_fs_type reads the type from the volume's own mount table entry" {
+    # BSD df -T selects types instead of printing them, so the Time Machine
+    # sweep read every volume's type as empty and never skipped a share.
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/system.sh"
+
+TABLE='/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk5s2 on /Volumes/Backup (hfs, local, nodev, nosuid, journaled, noowners)
+/dev/disk6s1 on /Volumes/Backup 2 (apfs, local, nodev, nosuid, journaled)
+//me@nas/share on /Volumes/share (smbfs, nodev, nosuid, mounted by me)
+//me@nas/trap on /Volumes/trap (hfs, local) (smbfs, nodev, nosuid, mounted by me)
+nas:/export on /Volumes/export (nfs, asynchronous)'
+TABLE_RC=0
+_mole_mount_table() { printf '%s\n' "$TABLE"; return "$TABLE_RC"; }
+type_of() {
+    local rc=0 fs_type=""
+    fs_type=$(time_machine_volume_fs_type "$2") || rc=$?
+    echo "$1=$fs_type:$rc"
+}
+type_of backup /Volumes/Backup
+type_of backup2 "/Volumes/Backup 2"
+type_of share /Volumes/share
+type_of trap "/Volumes/trap (hfs, local)"
+type_of trapprefix /Volumes/trap
+type_of export /Volumes/export
+type_of missing /Volumes/Gone
+TABLE_RC=1
+type_of unreadable /Volumes/Backup
+TABLE_RC=124
+type_of timeout /Volumes/Backup
+TABLE_RC=130
+type_of signal /Volumes/Backup
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local expected
+    for expected in backup=hfs:0 backup2=apfs:0 share=smbfs:0 trap=smbfs:0 trapprefix=unknown:0 \
+        export=nfs:0 missing=unknown:0 unreadable=unknown:0 timeout=:124 signal=:130; do
+        [[ "$output" == *"$expected"* ]] || { echo "missing $expected"; echo "$output"; return 1; }
+    done
+}
+
 @test "clean_local_snapshots runs no tmutil while a network share is mounted" {
     run /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1115,6 +1219,58 @@ EOF
     [[ "$output" == *"Homebrew cleanup"*"88.5MB"* ]] || { echo "$output"; return 1; }
 }
 
+@test "clean_homebrew logs a successful cleanup in operations.log (#2056)" {
+    local script="$HOME/brew-oplog.sh"
+    cat > "$script" << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/brew.sh"
+
+mkdir -p "$HOME/.cache/mole"
+rm -f "$HOME/.cache/mole/brew_last_cleanup"
+
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+note_activity() { :; }
+log_operation() { echo "OPLOG:$2|$3|$4"; }
+run_with_timeout() {
+    shift
+    "$@"
+}
+brew() {
+    case "$1" in
+        cleanup)
+            case "$BREW_CLEANUP_RESULT" in
+                sized)
+                    echo "Removing: /opt/homebrew/Cellar/node/24.1.0... (2,011 files, 88.5MB)"
+                    echo "==> This operation has freed approximately 88.5MB of disk space."
+                    ;;
+                failed) return 1 ;;
+            esac
+            return 0
+            ;;
+        *) return 0 ;;
+    esac
+}
+
+clean_homebrew
+EOF
+
+    run env BREW_CLEANUP_RESULT=sized /bin/bash --noprofile --norc "$script"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"OPLOG:REMOVED|brew cleanup|owner command: 88.5MB"* ]] || { echo "$output"; return 1; }
+
+    # A cleanup that printed no size still ran, as with the Docker prunes.
+    run env BREW_CLEANUP_RESULT=quiet /bin/bash --noprofile --norc "$script"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"OPLOG:REMOVED|brew cleanup|owner command"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"owner command:"* ]] || { echo "$output"; return 1; }
+
+    run env BREW_CLEANUP_RESULT=failed /bin/bash --noprofile --norc "$script"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"OPLOG:"* ]] || { echo "$output"; return 1; }
+}
+
 @test "brew_cleanup_size_kb converts Homebrew's decimal sizes and rejects other text (#2047)" {
     run /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1217,6 +1373,55 @@ EOF
     [[ "$output" == *"BREW=143 RC=143 CANCEL=143 RESTORED=yes STAMPED=no AUTOREMOVE=0"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"BREW=1 RC=0 CANCEL=0 RESTORED=yes STAMPED=no AUTOREMOVE=1"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"BREW=124 RC=0 CANCEL=0 RESTORED=yes STAMPED=no AUTOREMOVE=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_homebrew gives brew cleanup 120s that Ctrl-C can cut short, in the preview and the real run" {
+    # The preview took 55.6s cold on an Intel Mac with 122 formulae, so the old
+    # 20s package budget stopped every run and none finished. A timeout binary
+    # would also keep Ctrl-C from brew for that long (#2121), so both calls go
+    # through the interruptible wrapper, and the preview's 130 cancels the run.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_CURRENT_COMMAND=clean \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/brew.sh"
+
+TRACE="$HOME/brew-budget.trace"
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+note_activity() { :; }
+snapshot_homebrew_active_links() { :; }
+restore_homebrew_active_links() { :; }
+run_with_timeout() {
+    local duration="$1"
+    shift
+    if [[ "$1 $2" == "brew cleanup" ]]; then
+        printf 'budget=%s bin=%s args=%s\n' "$duration" "${MO_TIMEOUT_BIN-unset}" "$*" >> "$TRACE"
+        return "$BREW_RC"
+    fi
+    "$@"
+}
+brew() { return 0; }
+
+MO_TIMEOUT_BIN=/usr/bin/timeout
+for DRY_RUN in true false; do
+    for BREW_RC in 0 130; do
+        rm -f "$HOME/.cache/mole/brew_last_cleanup"
+        : > "$TRACE"
+        MOLE_CLEAN_CANCEL_STATUS=0
+        rc=0
+        clean_homebrew > /dev/null 2>&1 || rc=$?
+        printf 'DRY=%s BREW=%s RC=%s CANCEL=%s %s\n' "$DRY_RUN" "$BREW_RC" "$rc" \
+            "$MOLE_CLEAN_CANCEL_STATUS" "$(cat "$TRACE")"
+    done
+done
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=true BREW=0 RC=0 CANCEL=0 budget=120 bin= args=brew cleanup --prune=30 --dry-run" || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=true BREW=130 RC=130 CANCEL=130 budget=120 bin= args=brew cleanup --prune=30 --dry-run" || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=false BREW=0 RC=0 CANCEL=0 budget=120 bin= args=brew cleanup --prune=30" || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=false BREW=130 RC=130 CANCEL=130 budget=120 bin= args=brew cleanup --prune=30" || { echo "$output"; return 1; }
 }
 
 @test "clean_homebrew prevents cleanup from implicitly autoremoving formulae" {
@@ -3119,4 +3324,28 @@ EOF2
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == "rc=1 bound=" ]] || { echo "$output"; return 1; }
     [[ -f "$HOME/swap-target/access.log" ]]
+}
+
+@test "idleassetsd locator skips Darwin cache siblings and still finds the temp directory" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/system.sh"
+root="$HOME/darwin-folders"
+target="$root/zz/owner/T/com.apple.idleassetsd"
+sibling="$root/zz/owner/C"
+mkdir -p "$target" "$sibling/T/com.apple.idleassetsd"
+chmod 000 "$sibling"
+trap 'chmod 700 "$sibling"' EXIT
+sudo() {
+    [[ "$1" == -n ]] && shift
+    [[ "$1" == find ]] || return 1
+    shift
+    /usr/bin/find "$@"
+}
+run_with_timeout() { shift; "$@"; }
+result="$HOME/idleasset-results"
+_materialize_idleassetsd_temp_dirs "$result" 3 "$root" || exit 1
+[[ "$(tr '\0' '\n' < "$result")" == "$target" ]] || exit 1
+BASH
+    [ "$status" -eq 0 ]
 }

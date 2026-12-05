@@ -18,9 +18,7 @@ class UpstreamIsolation(unittest.TestCase):
         (self.root / "cmd/status/metrics.go").write_text("package main\n")
         self.agents = self.root / "AGENTS.md"
         self.upstream_rules = "# Upstream rules\n\nPreserve the execution core.\n"
-        self.fork_rules = ("\n<!-- mole-dashboard-fork:start -->\n"
-                           "## Dashboard delivery\n\nCommit, push, and deploy.\n"
-                           "<!-- mole-dashboard-fork:end -->\n")
+        self.fork_rules = "# Dashboard delivery\n\nCommit, push, and deploy.\n"
         self.agents.write_text(self.upstream_rules)
         self.git("init", "-q")
         self.git("config", "user.name", "Fixture")
@@ -62,21 +60,20 @@ class UpstreamIsolation(unittest.TestCase):
         self.git("add", "cmd")
         self.check_guard("core-diff")
 
-    def test_appended_fork_policy_is_allowed_in_worktree_and_index(self):
-        self.agents.write_text(self.upstream_rules + self.fork_rules)
+    def test_desktop_policy_is_allowed_in_worktree_and_index(self):
+        (self.root / "desktop/AGENTS.md").write_text(self.fork_rules)
         self.check_guard()
-        self.git("add", "AGENTS.md")
+        self.git("add", "desktop/AGENTS.md")
         self.check_guard()
 
-    def test_fork_policy_cannot_hide_changed_upstream_instructions(self):
+    def test_upstream_policy_must_match_exactly(self):
         for text in (self.upstream_rules.replace("Preserve", "Rewrite"),
-                     self.upstream_rules.replace("Preserve", "Rewrite") + self.fork_rules,
-                     self.upstream_rules + self.fork_rules + "Extra instructions\n",
-                     self.upstream_rules + self.fork_rules + self.fork_rules,
-                     self.upstream_rules + self.fork_rules.replace("fork:end", "fork:broken")):
+                     self.upstream_rules + self.fork_rules):
             with self.subTest(text=text):
                 self.agents.write_text(text)
                 self.check_guard("agent-policy-diff")
+        self.git("add", "AGENTS.md")
+        self.check_guard("agent-policy-diff")
         self.agents.unlink()
         self.check_guard("agent-policy-diff")
 

@@ -419,6 +419,21 @@ should_protect_path() {
                 "$HOME/.bash_history.bak"* | "$HOME/.zsh_history.bak"*)
                 return 0
                 ;;
+            # Chromium extension storage: settings, state, declarative rules and
+            # the MV3 service worker scripts. Mole Mac once offered Service
+            # Worker/ScriptCache and broke MV3 extensions. No rule lists these;
+            # this keeps a future glob from reaching them (Mole CLI (Windows)
+            # e4e29c99). Service Worker/CacheStorage stays cleanable.
+            */"Local Extension Settings" | */"Local Extension Settings/"* | \
+                */"Sync Extension Settings" | */"Sync Extension Settings/"* | \
+                */"Managed Extension Settings" | */"Managed Extension Settings/"* | \
+                */"Extension State" | */"Extension State/"* | \
+                */"Extension Rules" | */"Extension Rules/"* | \
+                */"Extension Scripts" | */"Extension Scripts/"* | \
+                */"Service Worker/ScriptCache" | */"Service Worker/ScriptCache/"* | \
+                */"Service Worker/Database" | */"Service Worker/Database/"*)
+                return 0
+                ;;
         esac
     fi
 
@@ -439,11 +454,30 @@ should_protect_path() {
     case "$path" in
         "$HOME/Library/Caches/Codex/Default/Cache/"* | \
             "$HOME/Library/Caches/Codex/Default/Code Cache/"* | \
-            "$HOME/Library/Caches/Codex/Default/Partitions/codex-browser-app/Cache/"* | \
-            "$HOME/Library/Caches/Codex/Default/Partitions/codex-browser-app/Code Cache/"* | \
             "$HOME/Library/Caches/Codex/codex-browser-app/Cache/"* | \
             "$HOME/Library/Caches/Codex/codex-browser-app/Code Cache/"*)
             _known_rebuildable_cache_path=true
+            ;;
+        "$HOME/Library/Caches/ms-playwright-mcp/mcp-"*/Default/*)
+            # Playwright MCP profiles hold sign-ins; only the Default cache
+            # leaves of exactly one profile segment are rebuildable.
+            local _pw_mcp_rest="${path#"$HOME/Library/Caches/ms-playwright-mcp/"}"
+            local _pw_mcp_leaf="${_pw_mcp_rest#*/}"
+            case "$_pw_mcp_leaf" in
+                "Default/Cache/"* | "Default/Code Cache/"* | "Default/GPUCache/"* | \
+                    "Default/DawnGraphiteCache/"* | "Default/DawnWebGPUCache/"*)
+                    _known_rebuildable_cache_path=true
+                    ;;
+            esac
+            ;;
+        "$HOME/Library/Caches/Codex/Default/Partitions/"*/*)
+            # One webview partition per MCP app sandbox plus codex-browser-app.
+            # Strip exactly one partition segment, so a Cache folder nested
+            # deeper, such as under Local Storage, keeps its protection.
+            local _codex_partition_leaf="${path#"$HOME/Library/Caches/Codex/Default/Partitions/"*/}"
+            case "$_codex_partition_leaf" in
+                "Cache/"* | "Code Cache/"*) _known_rebuildable_cache_path=true ;;
+            esac
             ;;
     esac
 
@@ -572,6 +606,21 @@ should_protect_path() {
             */.[Cc][Ll][Aa][Uu][Dd][Ee]/[Hh][Ii][Ss][Tt][Oo][Rr][Yy].[Jj][Ss][Oo][Nn][Ll])
             return 0
             ;;
+        # The other AI tool stores Mole Mac's PathGuard refuses: plans, tasks,
+        # plugins, skills, memories, attachments, generated images and session
+        # archives are user data, not caches. No rule reaches them today.
+        */.claude/plans | */.claude/plans/* | */.claude/tasks | */.claude/tasks/* | \
+            */.claude/plugins | */.claude/plugins/* | */.claude/skills | */.claude/skills/* | \
+            */.claude/backups | */.claude/backups/* | */.claude/paste-cache | */.claude/paste-cache/* | \
+            */.codex/archived_sessions | */.codex/archived_sessions/* | \
+            */.codex/sqlite | */.codex/sqlite/* | */.codex/memories | */.codex/memories/* | \
+            */.codex/attachments | */.codex/attachments/* | \
+            */.codex/generated_images | */.codex/generated_images/* | \
+            */.codex/computer-use | */.codex/computer-use/* | */.codex/plugins | */.codex/plugins/* | \
+            */.grok/sessions | */.grok/sessions/* | \
+            */.gemini/antigravity | */.gemini/antigravity/* | */.gemini/tmp | */.gemini/tmp/*)
+            return 0
+            ;;
         # Bluetooth and WiFi configurations
         */ByHost/com.apple.bluetooth.* | */ByHost/com.apple.wifi.*)
             return 0
@@ -615,10 +664,20 @@ should_protect_path() {
             /private/var/folders/*/C/com.paceap.eden.iLokLicenseManager*)
             return 0
             ;;
-        */Library/Caches/ms-playwright | */Library/Caches/ms-playwright/* | \
+        # Playwright MCP keeps persistent browser profiles here, with sign-ins;
+        # only the cache leaves marked rebuildable above may go.
+        */Library/Caches/ms-playwright-mcp | */Library/Caches/ms-playwright-mcp/*)
+            [[ "$_known_rebuildable_cache_path" == "true" ]] || return 0
+            ;;
+        # Browser builds (ms-playwright) and the playwright-go driver
+        # (ms-playwright-go) are what Playwright launches, not caches.
+        # Coursier keeps sbt's dependency store (v1) and the JDK that
+        # `cs setup` points JAVA_HOME at (arc; jvm before Coursier 2.1).
+        */Library/Caches/ms-playwright* | \
             */Library/Caches/camoufox | */Library/Caches/camoufox/* | \
             */Library/Caches/Cypress | */Library/Caches/Cypress/* | \
             */.cache/puppeteer | */.cache/puppeteer/* | \
+            */Library/Caches/Coursier | */Library/Caches/Coursier/* | \
             */Library/Caches/app.cotypist.Cotypist | */Library/Caches/app.cotypist.Cotypist/* | \
             */Library/Caches/com.displaylink.DisplayLinkUserAgent | */Library/Caches/com.displaylink.DisplayLinkUserAgent/* | \
             */Library/Caches/com.lasersoft-imaging.SilverFast9 | */Library/Caches/com.lasersoft-imaging.SilverFast9/* | \
@@ -2083,6 +2142,13 @@ find_app_files() {
         for claude_3p_dir in "$HOME/Library/Application Support/Claude-3p" "$HOME/Library/Logs/Claude-3p"; do
             [[ -d "$claude_3p_dir" && ! -L "$claude_3p_dir" ]] && files_to_clean+=("$claude_3p_dir")
         done
+    fi
+
+    # Antigravity keeps its extensions in ~/.antigravity. The name patterns
+    # already reach its Library folders, but a top-level dotdir needs an exact
+    # product rule, as ~/.vscode does above. Issue #2165.
+    if [[ "$collect_toolchain_leftovers" == "true" && "$bundle_id" == "com.google.antigravity" ]]; then
+        [[ -d "$HOME/.antigravity" && ! -L "$HOME/.antigravity" ]] && files_to_clean+=("$HOME/.antigravity")
     fi
 
     # 7. Raycast

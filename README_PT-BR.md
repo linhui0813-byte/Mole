@@ -16,7 +16,7 @@
   <img src="./docs/img/big-mole.png" alt="Resultados da limpeza do Mole" width="1000" />
 </p>
 
-> 💡 Este repositório é a CLI gratuita e open source (`mo`). Prefere um app nativo? O [Mole for Mac](https://mole.fit/) é um download separado, com limpeza revisada antes de apagar, resíduos testados para mais de 800 apps, manutenção, análise detalhada do disco, status em tempo real e controle das ventoinhas em Macs compatíveis. No Windows, o app nativo é o [Mole for Windows](https://mole.fit/windows). `brew install mole` instala apenas a CLI.
+> 💡 Este repositório é a CLI gratuita e open source (`mo`), e `brew install mole` instala apenas a CLI. O [app nativo Mole para Mac e Windows](https://mole.fit/pt-br) tem mais recursos, é mais fácil de usar e é baixado à parte.
 
 ## Recursos
 
@@ -105,7 +105,7 @@ mo analyze /private/tmp      # Revisa pastas temporárias do usuário
 Para instalar uma versão específica, passe qualquer tag da [página de releases](https://github.com/tw93/mole/releases), com ou sem o `V` inicial. Para acompanhar o branch de desenvolvimento, passe `main`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash -s -- 1.51.0
+curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash -s -- 1.75.0
 curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash -s -- main
 ```
 
@@ -223,7 +223,7 @@ Free space: 223.5GB (+4.5GB)
 
 `mo uninstall` remove um app instalado junto com os arquivos relacionados que o Mole consegue associar a ele. Dados compartilhados são mantidos quando outra cópia instalada ainda os usa. Se o app já foi removido, use `mo clean` para procurar resíduos.
 
-Dados pessoais, incluindo ajustes e plugins, são mantidos por padrão. Pressione `D` na pré-visualização da remoção para selecionar caminhos de dados individuais. `mo uninstall --with-data` começa com esses dados selecionados, exceto perfis de navegador e contêineres de App Group; a pré-visualização os lista separadamente e `D` ainda permite manter qualquer caminho. Depois da remoção, referências em configurações de shell, Hook ou MCP são listadas apenas por arquivo e linha; o Mole não edita essas configurações.
+Dados gravados sob o identificador do próprio app, como contêiner, ajustes e armazenamento web, são removidos com ele; outros dados pessoais encontrados pelo nome são mantidos por padrão, e `mo uninstall --keep-data` mantém tudo. Pressione `D` na pré-visualização da remoção para selecionar caminhos de dados individuais. `mo uninstall --with-data` começa com esses dados selecionados, exceto perfis de navegador e contêineres de App Group; a pré-visualização os lista separadamente e `D` ainda permite manter qualquer caminho. Depois da remoção, referências em configurações de shell, Hook ou MCP são listadas apenas por arquivo e linha; o Mole não edita essas configurações.
 
 ```text
 $ mo uninstall
@@ -239,15 +239,17 @@ Files to be removed:
 ✓ Photoshop 2024, 4.20GB
   ✓ /Applications/Adobe Photoshop 2024/Adobe Photoshop 2024.app
 
+Personal data to remove:
+  ✓ ~/Library/Preferences/com.adobe.Photoshop.plist
+
 Personal data kept:
   ~/Library/Application Support/Adobe/Adobe Photoshop 2024
-  ~/Library/Preferences/com.adobe.Photoshop.plist
 
 D choose personal data
 
 ======================================================================
 Uninstall complete
-Removed 1 app, freed 4.20GB: Photoshop 2024
+Removed 1 app · 4.20GB: Photoshop 2024
 ======================================================================
 ```
 
@@ -522,4 +524,4 @@ Estas pessoas queridas já fizeram isso 🐱
 
 ## Licença
 
-O Mole é open source sob a GPL-3.0; veja [LICENSE](LICENSE). Qualquer versão modificada que você compartilhar deve continuar sob a mesma licença. Se fizer um fork do Mole, use um nome diferente e dê o crédito ao Mole como projeto de origem. O [Mole for Mac](https://mole.fit) é um app proprietário separado, e o Mole está aqui para ficar.
+O Mole é open source sob a GPL-3.0; veja [LICENSE](LICENSE). Qualquer versão modificada que você compartilhar deve continuar sob a mesma licença. Se fizer um fork do Mole, use um nome diferente e dê o crédito ao Mole como projeto de origem; veja [TRADEMARK.md](TRADEMARK.md). O [Mole for Mac](https://mole.fit) é um app proprietário separado, e o Mole está aqui para ficar.

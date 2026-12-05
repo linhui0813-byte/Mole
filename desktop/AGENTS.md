@@ -1,0 +1,9 @@
+# Dashboard delivery in Hui's fork
+
+**Automatically commit, push, and deploy every completed dashboard change or update.** Hui gives standing authorization for this workflow; carry it through without another confirmation so the running app matches the delivered source.
+
+1. Keep dashboard source, adapters, tests, and documentation in `desktop/`. Keep tracked files outside `desktop/` identical to the pinned upstream revision.
+2. Run `./desktop/check-upstream.sh`, `python3 desktop/Tests/test_upstream_isolation.py`, and the build and affected checks in `desktop/README.md`, plus the checks required by the root `AGENTS.md`. Distinguish the known upstream failures documented in `desktop/UPSTREAM_STATUS.md` from new failures; report them without changing the core or weakening an assertion.
+3. Review and commit only the dashboard change and its accompanying policy edits, preserving unrelated staged, modified, and untracked files. Push the commit to `origin` on `native-dashboard` and verify the remote commit matches. Use Hui's configured Git identity. This authorization covers this policy's maintenance; pushes to `main`, `upstream`, or release tags require separate authorization.
+4. Deploy locally: preserve a copy of the last verified app, quit the running dashboard, rebuild the committed revision with `./desktop/build.sh`, and reopen `desktop/build/Mole Dashboard.app`. Verify its bundled `DashboardSourceCommit.txt` equals the pushed commit, its signature passes, and the native window shows live readings. Deployment means this local Mac app; public distribution and system-wide installation require a separate request.
+5. Report the commit, push, and deployment results. If a new required check, push, build, or live verification fails, fix the scoped cause and retry; if it remains blocked, state the failed stage and retain the last verified app rather than claiming completion.

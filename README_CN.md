@@ -16,7 +16,7 @@
   <img src="./docs/img/big-mole.png" alt="Mole 清理效果" width="1000" />
 </p>
 
-> 💡 这个仓库是免费开源的命令行工具（`mo`），喜欢图形界面的话可以单独下载 [Mole for Mac](https://mole.fit/)，支持删除前逐项确认、实测 800 多款软件的卸载残留、系统维护、逐层分析磁盘空间、实时状态监控，以及在支持的 Mac 上控制风扇，Windows 上对应的原生 App 是 [Mole for Windows](https://mole.fit/zh/windows)，`brew install mole` 只会安装命令行工具。
+> 💡 这个仓库是免费开源的命令行工具（`mo`），`brew install mole` 只会安装它，想用图形界面可以单独下载 [Mac 和 Windows 版 App](https://mole.fit/zh)，功能更多也更易用。
 
 ## 功能
 
@@ -105,7 +105,7 @@ mo analyze /private/tmp      # 仅查看临时目录（不自动清理）
 想装特定版本就传入 [Releases 页面](https://github.com/tw93/mole/releases) 里的任意 Tag，带不带开头的 `V` 都行，想跟开发分支就传 `main`：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash -s -- 1.51.0
+curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash -s -- 1.75.0
 curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash -s -- main
 ```
 
@@ -223,7 +223,7 @@ Free space: 223.5GB (+4.5GB)
 
 `mo uninstall` 移除已安装的应用，以及 Mole 能确认属于这个应用的相关文件；若同一应用的另一个已安装副本仍在使用这些文件，会自动保留，应用此前已被手动删除的话，运行 `mo clean` 扫描残留。
 
-设置、插件等个人数据默认保留，在卸载预览页按 `D` 可逐项选择要删除的数据路径，用 `mo uninstall --with-data` 时这些数据会预先选中，浏览器配置文件与 App Group 容器除外，预览里单独列出，仍可按 `D` 保留任意路径，卸载后若发现 shell、Hook 或 MCP 配置仍引用已删除的路径，只提示文件和行号，不修改配置。
+以 App 自己的标识命名的数据（容器、设置、网页存储等）随 App 一起移除，按名称匹配到的其他个人数据默认保留，用 `mo uninstall --keep-data` 时全部保留，在卸载预览页按 `D` 可逐项选择要删除的数据路径，用 `mo uninstall --with-data` 时这些数据会预先选中，浏览器配置文件与 App Group 容器除外，预览里单独列出，仍可按 `D` 保留任意路径，卸载后若发现 shell、Hook 或 MCP 配置仍引用已删除的路径，只提示文件和行号，不修改配置。
 
 ```text
 $ mo uninstall
@@ -239,15 +239,17 @@ Files to be removed:
 ✓ Photoshop 2024, 4.20GB
   ✓ /Applications/Adobe Photoshop 2024/Adobe Photoshop 2024.app
 
+Personal data to remove:
+  ✓ ~/Library/Preferences/com.adobe.Photoshop.plist
+
 Personal data kept:
   ~/Library/Application Support/Adobe/Adobe Photoshop 2024
-  ~/Library/Preferences/com.adobe.Photoshop.plist
 
 D choose personal data
 
 ======================================================================
 Uninstall complete
-Removed 1 app, freed 4.20GB: Photoshop 2024
+Removed 1 app · 4.20GB: Photoshop 2024
 ======================================================================
 ```
 
@@ -514,4 +516,4 @@ Raycast 装好后要手动设置一次：
 
 ## 开源协议
 
-Mole 基于 GPL-3.0 协议开源（详见 [LICENSE](LICENSE)），任何修改与分发的版本需要保持相同的开源协议，如果你将 Mole 分叉为其他独立产品，请使用不同名称并注明出处。[Mole for Mac](https://mole.fit) 是独立的闭源 App，Mole 会长期维护下去。
+Mole 基于 GPL-3.0 协议开源（详见 [LICENSE](LICENSE)），任何修改与分发的版本需要保持相同的开源协议，如果你将 Mole 分叉为其他独立产品，请使用不同名称并注明出处，详见 [TRADEMARK.md](TRADEMARK.md)。[Mole for Mac](https://mole.fit) 是独立的闭源 App，Mole 会长期维护下去。

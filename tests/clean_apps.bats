@@ -2264,6 +2264,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2330,6 +2333,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2391,6 +2397,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 _mole_bounded_sudo() { return 124; }
 note_activity() { printf 'ACTIVITY\n'; }
 clean_orphaned_system_services
@@ -2407,6 +2416,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
 note_activity() { printf 'ACTIVITY\n'; }
@@ -2430,6 +2442,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2485,12 +2500,66 @@ EOF
     [[ "$output" != *"Would remove orphaned service"* ]] || return 1
 }
 
+@test "orphan service program lookup reads Program before ProgramArguments (#2148)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 \
+        DRY_RUN=true MOLE_DRY_RUN=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+_privileged_helper_root_exists() { return 1; }
+_mole_materialize_bounded_sudo_find() { : > "$1"; }
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "$1" in
+        true) return 0 ;;
+        /usr/libexec/PlistBuddy) command "$@" ;;
+        *) return 99 ;;
+    esac
+}
+
+fixture=$(mktemp -d)
+make_plist() {
+    local name="$1"
+    shift
+    local entry
+    for entry in "$@"; do
+        /usr/libexec/PlistBuddy -c "Add $entry" "$fixture/$name.plist" > /dev/null
+    done
+}
+make_plist both ":Program string /fixture/program" ":ProgramArguments array" ":ProgramArguments:0 string /fixture/argument"
+make_plist arguments ":ProgramArguments array" ":ProgramArguments:0 string /fixture/argument"
+make_plist relative ":Program string relative" ":ProgramArguments array" ":ProgramArguments:0 string /fixture/argument"
+
+# Defines the nested probes; the inventory is empty, so nothing is removed.
+clean_orphaned_system_services
+service_cleanup_deadline=$((SECONDS + 15))
+for name in both arguments relative; do
+    rc=0
+    result=$(_plist_binary_path "$fixture/$name.plist") || rc=$?
+    printf '%s=[%s:%s]\n' "$name" "$rc" "$result"
+done
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"both=[0:/fixture/program]"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"arguments=[0:/fixture/argument]"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"relative=[2:]"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_orphaned_system_services keeps earlier candidates when a later privileged inventory times out" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 \
         DRY_RUN=false MOLE_DRY_RUN=0 /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2566,6 +2635,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2617,6 +2689,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2672,6 +2747,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2750,6 +2828,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2807,6 +2888,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2870,6 +2954,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -2942,6 +3029,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3018,6 +3108,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3083,6 +3176,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3148,6 +3244,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3224,6 +3323,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3292,6 +3394,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3299,6 +3404,7 @@ note_activity() { :; }
 debug_log() { :; }
 should_protect_path() { return 1; }
 bundle_has_installed_app() { return 1; }
+mole_spotlight_answers_bundle_queries() { return 0; }
 _privileged_helper_is_developer_id_signed() {
     printf 'SIGNATURE_CHECK:%s\n' "$1"
     [[ "$SIGNED" == "1" ]]
@@ -3348,6 +3454,98 @@ EOF
     done
 }
 
+@test "clean_orphaned_system_services offers no live helper when Spotlight cannot answer" {
+    # The resolver walks only the known app roots, so a helper's app installed
+    # elsewhere (a Downloads copy, an external disk) is found only through
+    # Spotlight. A Spotlight that cannot find Finder (indexing off) proves
+    # nothing by missing, so a signed live helper stays, through the launchd
+    # plist and straight from the helper root; Mole Mac's root helper refuses
+    # the same way. The same fixture with Spotlight answering removes both, so
+    # the refusal cannot pass by never reaching the question.
+    local spotlight
+    for spotlight in no yes; do
+    run env SPOTLIGHT="$spotlight" HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 \
+        DRY_RUN=false MOLE_DRY_RUN=0 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { printf 'DEBUG:%s\n' "$*"; }
+should_protect_path() { return 1; }
+bundle_has_installed_app() { return 1; }
+mole_spotlight_answers_bundle_queries() {
+    printf 'SPOTLIGHT_ASKED\n'
+    [[ "$SPOTLIGHT" == yes ]]
+}
+_privileged_helper_is_developer_id_signed() { return 0; }
+_privileged_helper_root_exists() { return 0; }
+
+tmp_dir=$(mktemp -d)
+tmp_plist="$tmp_dir/com.vendor.live.plist"
+helper_binary="/Library/PrivilegedHelperTools/com.vendor.live.helper"
+/usr/libexec/PlistBuddy -c "Add :Program string $helper_binary" "$tmp_plist" > /dev/null 2>&1
+bare_helper="$tmp_dir/com.vendor.bare.helper"
+touch "$bare_helper"
+
+_mole_materialize_bounded_sudo_find() {
+    if [[ "$3" == "/Library/LaunchDaemons" ]]; then
+        printf '%s\0' "$tmp_plist" > "$1"
+    elif [[ "$3" == "/Library/PrivilegedHelperTools" ]]; then
+        printf '%s\0' "$bare_helper" > "$1"
+    else
+        : > "$1"
+    fi
+}
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "${1:-}" in
+        true) return 0 ;;
+        test)
+            [[ "${2:-}" == "-e" && "${3:-}" == "$helper_binary" ]] || return 1
+            return 0
+            ;;
+        find)
+            case "${2:-}" in
+                /Library/PrivilegedHelperTools) printf '%s\0' "$bare_helper" ;;
+                *) : ;;
+            esac
+            return 0
+            ;;
+        /usr/libexec/PlistBuddy | /usr/bin/stat) command "$@" ;;
+        du) printf '4\n' ;;
+        launchctl) return 0 ;;
+        *) return 0 ;;
+    esac
+}
+safe_sudo_remove() {
+    printf 'REMOVE:%s\n' "$1"
+    return 0
+}
+
+clean_orphaned_system_services
+EOF
+    [ "$status" -eq 0 ] || { echo "$spotlight: $output"; return 1; }
+    [[ $(grep -c SPOTLIGHT_ASKED <<< "$output") -eq 1 ]] || { echo "$spotlight: Spotlight asked other than once: $output"; return 1; }
+    # The scan and the removal recheck each ask; "Found" is the scan's count,
+    # so a scan that offers a live helper fails even though the recheck
+    # would still keep it.
+    if [[ "$spotlight" == no ]]; then
+        [[ "$output" != *"DEBUG:Found "* ]] || { echo "the scan offered a live helper Spotlight could not rule out: $output"; return 1; }
+        [[ "$output" != *"REMOVE:"* ]] || { echo "offered a live helper Spotlight could not rule out: $output"; return 1; }
+    else
+        [[ "$output" == *"DEBUG:Found 2 orphaned system services"* ]] || { echo "the scan did not offer both rows: $output"; return 1; }
+        [[ "$output" == *"REMOVE:"*"com.vendor.live.plist"* ]] || { echo "the launchd row never reached the question: $output"; return 1; }
+        [[ "$output" == *"REMOVE:"*"com.vendor.bare.helper"* ]] || { echo "the bare helper never reached the question: $output"; return 1; }
+    fi
+    done
+}
+
 @test "clean_orphaned_system_services lists a bare helper only when it is Developer ID signed" {
     # Straight from PrivilegedHelperTools: an unsigned binary and a helper-root
     # .plist beside one stay; a signed vendor helper whose app is gone is
@@ -3358,6 +3556,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3365,6 +3566,7 @@ note_activity() { :; }
 debug_log() { :; }
 should_protect_path() { return 1; }
 bundle_has_installed_app() { return 1; }
+mole_spotlight_answers_bundle_queries() { return 0; }
 _privileged_helper_is_developer_id_signed() { [[ "$1" == *com.vendor.gone.helper ]]; }
 _privileged_helper_root_exists() { return 0; }
 
@@ -3428,6 +3630,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3481,6 +3686,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3488,6 +3696,7 @@ note_activity() { :; }
 debug_log() { :; }
 should_protect_path() { return 1; }
 bundle_has_installed_app() { return 1; }
+mole_spotlight_answers_bundle_queries() { return 0; }
 
 tmp_dir=$(mktemp -d)
 tmp_plist="$tmp_dir/com.example.helper.plist"
@@ -3536,6 +3745,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3584,6 +3796,244 @@ EOF
     [[ "$output" != *"REFERENCE_RC:0"* ]]
 }
 
+@test "orphan helper reference scan reads each unchanged registration once across helpers (#2130)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 \
+        DRY_RUN=false MOLE_DRY_RUN=0 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+should_protect_path() { return 1; }
+bundle_has_installed_app() { return 1; }
+
+tmp_dir=$(mktemp -d)
+count_file="$tmp_dir/reads"
+identity_count_file="$tmp_dir/helper-identities"
+: > "$count_file"
+: > "$identity_count_file"
+plists=()
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    plist="$tmp_dir/com.example.other$i.plist"
+    /usr/libexec/PlistBuddy -c "Add :Program string /usr/local/bin/other$i" "$plist" > /dev/null
+    plists+=("$plist")
+done
+# The three registrations that name the helpers sit last, the slow order.
+for name in one two three; do
+    plist="$tmp_dir/com.example.helper-$name.plist"
+    : > "$tmp_dir/helper-$name"
+    /usr/libexec/PlistBuddy -c "Add :Program string $tmp_dir/helper-$name" "$plist" > /dev/null
+    plists+=("$plist")
+done
+reference_scan=false
+_mole_materialize_bounded_sudo_find() {
+    if [[ "$reference_scan" == "true" && "$3" == "/Library/LaunchDaemons" ]]; then
+        printf '%s\0' "${plists[@]}" > "$1"
+    else
+        : > "$1"
+    fi
+}
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "${1:-}" in
+        true) return 0 ;;
+        /usr/libexec/PlistBuddy)
+            [[ "$reference_scan" == "true" ]] && echo read >> "$count_file"
+            command "$@"
+            ;;
+        *) return 0 ;;
+    esac
+}
+
+clean_orphaned_system_services
+reference_scan=true
+service_cleanup_deadline=$((SECONDS + 30))
+reads() { wc -l < "$count_file" | tr -d ' '; }
+candidate_under_check=""
+fail_first_helper_lookup=false
+fixture_stat() {
+    if [[ "${*: -1}" == "$candidate_under_check" ]]; then
+        printf 'lookup\n' >> "$identity_count_file"
+        if [[ "$fail_first_helper_lookup" == "true" && ! -e "$tmp_dir/lookup-retried" ]]; then
+            # Let both stat forms fail on the first identity lookup.
+            [[ "$1" == "-L" ]] || : > "$tmp_dir/lookup-retried"
+            return 1
+        fi
+    fi
+    /usr/bin/stat "$@"
+}
+STAT_BSD=fixture_stat
+# Called directly, never in a command substitution: the memo lives in this shell.
+check() {
+    r=0
+    candidate_under_check="$tmp_dir/helper-$1"
+    _orphan_service_helper_is_unreferenced "$candidate_under_check" "$service_cleanup_deadline" || r=$?
+}
+
+check one; [[ "$r" == "1" ]] || { echo "one: $r"; exit 1; }
+first=$(reads)
+check two; [[ "$r" == "1" ]] || { echo "two: $r"; exit 1; }
+check three; [[ "$r" == "1" ]] || { echo "three: $r"; exit 1; }
+after_three=$(reads)
+# A second pass, as before removal, over unchanged registrations.
+for name in one two three; do check "$name"; [[ "$r" == "1" ]] || { echo "again $name: $r"; exit 1; }; done
+second_pass=$(reads)
+helper_identity_checks=$(wc -l < "$identity_count_file" | tr -d ' ')
+printf 'READS first=%s three=%s again=%s helper_identities=%s\n' "$first" "$after_three" "$second_pass" "$helper_identity_checks"
+# One helper reads up to its own registration; the next two add only the two
+# registrations not yet read, and the second pass reads nothing.
+[[ "$after_three" -le $((first + 6)) ]] || { echo "later helpers re-read the inventory"; exit 1; }
+[[ "$second_pass" -eq "$after_three" ]] || { echo "the second pass read again"; exit 1; }
+# An unreferenced helper is still proven by the whole inventory.
+check four; [[ "$r" == "0" ]] || { echo "four: $r"; exit 1; }
+# A registration rewritten to name it has another identity and is read again.
+sleep 1
+/usr/libexec/PlistBuddy -c "Set :Program $tmp_dir/helper-four" "${plists[0]}" > /dev/null
+check four; [[ "$r" == "1" ]] || { echo "a rewritten registration was not re-read: $r"; exit 1; }
+# So is a new one.
+plist="$tmp_dir/com.example.new.plist"
+/usr/libexec/PlistBuddy -c "Add :Program string $tmp_dir/helper-five" "$plist" > /dev/null
+plists+=("$plist")
+check five; [[ "$r" == "1" ]] || { echo "a new registration was not read: $r"; exit 1; }
+# A different path to the same binary still claims it.
+: > "$tmp_dir/helper-six"
+ln -s "$tmp_dir/helper-six" "$tmp_dir/helper-alias"
+/usr/libexec/PlistBuddy -c "Add :Program string $tmp_dir/helper-alias" "$tmp_dir/alias.plist" > /dev/null
+plists+=("$tmp_dir/alias.plist")
+check six; [[ "$r" == "1" ]] || { echo "the program's alias was not recognized: $r"; exit 1; }
+fail_first_helper_lookup=true
+check six
+[[ -f "$tmp_dir/lookup-retried" ]] || { echo "the simulated lookup did not fail"; exit 1; }
+[[ "$r" == "1" ]] || { echo "a temporary stat failure hid the program's alias: $r"; exit 1; }
+[[ "$helper_identity_checks" -eq 6 ]] || { echo "expected one helper identity query per scan"; exit 1; }
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"READS first="* ]] || { echo "$output"; return 1; }
+    printf '%s\n' "$output"
+}
+
+run_orphan_service_registration_recheck() {
+    run env HOME="$BATS_TEST_TMPDIR/home" PROJECT_ROOT="$PROJECT_ROOT" RECHECK_CASE="$1" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 SYSTEM_CLEAN=true \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+sudo() { return 99; }
+safe_sudo_remove() { echo "Unexpected removal" >&2; exit 99; }
+_privileged_helper_root_exists() { return 1; }
+
+fixture=$(mktemp -d)
+registration="$fixture/registration.plist"
+document="$registration"
+helper="$fixture/helper-b"
+if [[ "$RECHECK_CASE" == linked ]]; then
+    document="$fixture/linked.plist"
+    ln -s "$document" "$registration"
+fi
+
+write_registration() {
+    printf '<plist version="1.0"><dict><key>Program</key><string>%s</string></dict></plist>\n' \
+        "$fixture/helper-$1" > "$document"
+    /usr/bin/perl -MTime::HiRes=utime -e 'utime($ARGV[0], $ARGV[0], $ARGV[1]) == 1 or die $!' "$2" "$document"
+}
+
+reference_scan=false
+_mole_materialize_bounded_sudo_find() {
+    if [[ "$reference_scan" == "true" && "$3" == "/Library/LaunchDaemons" ]]; then
+        printf '%s\0' "$registration" > "$1"
+    else
+        : > "$1"
+    fi
+}
+
+_mole_bounded_sudo() {
+    shift
+    if [[ "$*" == "-n true" ]]; then return 0; fi
+    [[ "${1:-}" == -n && "${2:-}" == /usr/libexec/PlistBuddy ]] || return 99
+    shift 2
+    [[ "$#" -ge 3 && "${!#}" == "$registration" ]] || return 99
+    local reads_program=false plist_rc=0
+    # Rewrite after the executable has been read, whether the caller reads
+    # the Program key or a full XML snapshot of this registration.
+    case "$#:$1:$2" in
+        "3:-c:Print :ProgramArguments:0") ;;
+        "3:-c:Print :Program") reads_program=true ;;
+        "4:-x:-c")
+            [[ "$3" == Print ]] || return 99
+            reads_program=true
+            ;;
+        *) return 99 ;;
+    esac
+    /usr/libexec/PlistBuddy "$@" || plist_rc=$?
+    if [[ "$RECHECK_CASE" == during-read && "$reads_program" == true && ! -e "$fixture/rewritten" ]]; then
+        write_registration b 1790000000.1
+        : > "$fixture/rewritten"
+    fi
+    return "$plist_rc"
+}
+
+# Load the inner helpers without discovering any deletion candidates.
+clean_orphaned_system_services
+reference_scan=true
+check_reference() {
+    reference_rc=0
+    _orphan_service_helper_is_unreferenced "$helper" "$((SECONDS + 10))" || reference_rc=$?
+}
+
+write_registration a 1790000000.1
+coarse_identity=$(/usr/bin/stat -f '%d:%i:%m:%z' "$registration")
+document_times=$(/usr/bin/stat -f '%Fm:%Fc' "$document")
+check_reference
+printf 'INITIAL=%s\n' "$reference_rc"
+if [[ "$RECHECK_CASE" == during-read ]]; then
+    [[ -f "$fixture/rewritten" ]] || exit 1
+else
+    rewrite_time=1790000000.1
+    [[ "$RECHECK_CASE" != linked ]] || rewrite_time=1790000002.2
+    write_registration b "$rewrite_time"
+fi
+[[ "$(/usr/bin/stat -f '%d:%i:%m:%z' "$registration")" == "$coarse_identity" ]] || exit 1
+if [[ "$RECHECK_CASE" != linked ]]; then
+    changed_times=$(/usr/bin/stat -f '%Fm:%Fc' "$document")
+    [[ "${changed_times%:*}" == "${document_times%:*}" && "$changed_times" != "$document_times" ]] || exit 1
+fi
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :Program' "$registration")" == "$helper" ]] || exit 1
+check_reference
+printf 'RECHECK=%s\n' "$reference_rc"
+EOF
+}
+
+@test "orphan helper reference scan re-reads a registration rewritten within the same second" {
+    run_orphan_service_registration_recheck same-second
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *$'INITIAL=0\nRECHECK=1'* ]] || { echo "$output"; return 1; }
+}
+
+@test "orphan helper reference scan re-reads a linked registration when its target changes" {
+    run_orphan_service_registration_recheck linked
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *$'INITIAL=0\nRECHECK=1'* ]] || { echo "$output"; return 1; }
+}
+
+@test "orphan helper reference scan retains a helper when its registration changes during parsing" {
+    run_orphan_service_registration_recheck during-read
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *$'INITIAL=2\nRECHECK=1'* ]] || { echo "$output"; return 1; }
+}
+
 @test "_privileged_helper_bundle_id_from_binary prefers Info.plist bundle ID over directory and executable names" {
     run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -3614,6 +4064,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3672,6 +4125,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3734,6 +4190,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3812,6 +4271,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3878,6 +4340,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3950,6 +4415,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -3989,12 +4457,148 @@ EOF
     [[ "$output" != *"Would remove orphaned service"* ]] || return 1
 }
 
+@test "clean_orphaned_system_services dry-run keeps what the real sink would refuse (#2140)" {
+    # Same fixture and stub as the real-run case above: uninstall mode lets a
+    # vendor helper plist through the first check, and the sink's validation
+    # then refuses it by name. Both runs must report it as protected.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=true /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { echo "debug: $*"; }
+should_protect_path() {
+  if [[ "${MOLE_UNINSTALL_MODE:-0}" == "1" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+tmp_dir="$(mktemp -d)"
+tmp_plist="$tmp_dir/com.adobe.example.plist"
+/usr/libexec/PlistBuddy -c "Add :Program string $tmp_dir/missing-helper" "$tmp_plist" 2>/dev/null || true
+
+sudo() {
+  if [[ "$1" == "-n" && "$2" == "true" ]]; then
+    return 0
+  fi
+  [[ "${1:-}" == "-n" ]] && shift
+  if [[ "$1" == "find" ]]; then
+    case "$2" in
+      /Library/LaunchDaemons) printf '%s\0' "$tmp_plist" ;;
+      *) : ;;
+    esac
+    return 0
+  fi
+  command "$@"
+}
+
+clean_orphaned_system_services
+EOF
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Found 1 orphaned"* ]] || return 1
+    [[ "$output" == *"skipped 1 protected"* ]] || return 1
+    [[ "$output" != *"Would remove orphaned service"* ]] || return 1
+}
+
+@test "a service named after an installed app is not orphaned when its program is gone (#2111)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=true /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { echo "debug: $*"; }
+should_protect_path() { return 1; }
+# Only the app itself is installed; no app carries the agent's own id, and
+# the vendor alone (two parts) must never count as an owner.
+scan_installed_apps() { printf '%s\n' com.example com.example.vendorapp com.other.app > "$1"; }
+
+tmp_dir="$(mktemp -d)"
+owned="$tmp_dir/com.example.vendorapp.status.agent.plist"
+stray="$tmp_dir/com.example.goneapp.status.agent.plist"
+/usr/libexec/PlistBuddy -c "Add :Program string $tmp_dir/missing-agent" "$owned" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :Program string $tmp_dir/missing-agent" "$stray" 2>/dev/null || true
+
+sudo() {
+  if [[ "$1" == "-n" && "$2" == "true" ]]; then
+    return 0
+  fi
+  [[ "${1:-}" == "-n" ]] && shift
+  if [[ "$1" == "find" ]]; then
+    case "$2" in
+      /Library/LaunchDaemons) printf '%s\0' "$owned" "$stray" ;;
+      *) : ;;
+    esac
+    return 0
+  fi
+  command "$@"
+}
+
+clean_orphaned_system_services
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Found 1 orphaned"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"Would remove orphaned service: "*"com.example.goneapp.status.agent.plist"* ]] || return 1
+    [[ "$output" != *"Would remove orphaned service: "*"com.example.vendorapp.status.agent.plist"* ]] || return 1
+}
+
+@test "an unreadable installed-app list keeps a service whose program is gone, and a signal cancels (#2111)" {
+    # Positive control: a scan that succeeds and claims nothing leaves the
+    # helper orphaned, so the fixture does reach the label check.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=true SCAN_RC=0 /bin/bash --noprofile --norc "$BATS_TEST_DIRNAME/helpers/orphan_label_index_case.sh"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"installed-app scan asked"* && "$output" == *"Would remove orphaned service"* ]] || { echo "$output"; return 1; }
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=true SCAN_RC=1 /bin/bash --noprofile --norc "$BATS_TEST_DIRNAME/helpers/orphan_label_index_case.sh"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"installed-app scan asked"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Would remove orphaned service"* ]] || { echo "$output"; return 1; }
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=true SCAN_RC=130 /bin/bash --noprofile --norc "$BATS_TEST_DIRNAME/helpers/orphan_label_index_case.sh"
+    [ "$status" -eq 130 ] || { echo "status=$status $output"; return 1; }
+    [[ "$output" == *"installed-app scan asked"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Would remove orphaned service"* ]] || return 1
+}
+
+@test "the orphan vendor guard covers the vendors uninstall sends to their own uninstallers" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+for id in com.kaspersky.kav.downloader com.teamviewer.Helper com.avast.hub.agent com.avg.hub.agent \
+    com.paloaltonetworks.gp.pangpsd com.cisco.secureclient.vpnagentd com.cisco.anyconnect.vpnagentd \
+    com.trendmicro.icore.wp com.sentinel-labs.agent com.malwarebytes.mbam.rtprotection.daemon \
+    com.kandji.agent com.google.santa.daemon com.objective-see.lulu com.microsoft.intune.agent; do
+    _orphan_service_vendor_protected "$id" "" || { echo "UNPROTECTED:$id"; exit 1; }
+done
+for id in com.cisco.webexmeetingsapp.agent com.avast.securebrowser.updater com.trendmicro.cleanerone.helper \
+    com.alibaba.dingtalk.helper com.example.plainapp.helper; do
+    if _orphan_service_vendor_protected "$id" ""; then echo "OVERMATCH:$id"; exit 1; fi
+done
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "clean_orphaned_system_services dry-run reports unprotected orphans (#886)" {
     # MOLE_TEST_NO_AUTH=0 overrides CI default so the function executes.
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=true /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -4037,6 +4641,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -4351,6 +4958,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 start_section_spinner() { :; }
 stop_section_spinner() { :; }
@@ -4623,6 +5233,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/apps.sh"
+# The label check reads one installed-app list; an empty one keeps this case
+# independent of the apps and caches other cases leave in the shared HOME.
+scan_installed_apps() { : > "$1"; }
 
 # Every hook appends to one file because the sizing call runs inside a
 # command substitution whose output is captured.

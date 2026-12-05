@@ -289,8 +289,50 @@ func TestScanPathConcurrentDedupsHardlinks(t *testing.T) {
 	if result.TotalSize != want {
 		t.Fatalf("expected hardlinked media counted once (total %d), got %d", want, result.TotalSize)
 	}
-	if !result.dedupedHardlink {
-		t.Fatalf("expected dedupedHardlink flag to be set when a hardlink is deduped")
+	if !result.hasSharedFiles {
+		t.Fatalf("expected hasSharedFiles flag to be set when a hardlink is deduped")
+	}
+}
+
+func TestDirectoryJSONDeduplicatesHardlinksAcrossRepeatedScans(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	left := filepath.Join(root, "left", "nested")
+	right := filepath.Join(root, "right")
+	plain := filepath.Join(root, "independent")
+	for _, dir := range []string{left, right, plain} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := filepath.Join(left, "media.bin")
+	control := filepath.Join(plain, "ordinary.bin")
+	payload := make([]byte, subdirCacheMinSize+4096)
+	for _, path := range []string{source, control} {
+		if err := os.WriteFile(path, payload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(source, filepath.Join(right, "media-link.bin")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := getActualFileSize(source, info)
+	if size < subdirCacheMinSize {
+		t.Fatalf("fixture allocated %d bytes, below cache threshold", size)
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		result := performDirectoryScanForJSON(root)
+		if result.ScanStatus != scanComplete || result.TotalSize != 2*size || result.TotalFiles != 3 || len(result.LargeFiles) != 2 {
+			t.Fatalf("scan %d: status=%s size=%d files=%d large=%d; want complete, %d bytes, 3 paths, 2 large files",
+				attempt, result.ScanStatus, result.TotalSize, result.TotalFiles, len(result.LargeFiles), 2*size)
+		}
+	}
+	if _, err := loadCacheFromDisk(plain); err != nil {
+		t.Fatalf("independent subtree should still be cached: %v", err)
 	}
 }
 
@@ -424,6 +466,165 @@ func TestUpdateKeyCtrlCQuits(t *testing.T) {
 	}
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatalf("expected tea.QuitMsg from quit command")
+	}
+}
+
+func TestUpdateKeyPagesThroughAnalyzeLists(t *testing.T) {
+	t.Run("directory viewport", func(t *testing.T) {
+		m := model{height: 16, entries: make([]dirEntry, 20), selected: 8}
+		updated, _ := m.updateKey(tea.KeyMsg{Type: tea.KeyPgDown})
+		m = updated.(model)
+		if m.selected != 13 || m.offset != 6 {
+			t.Fatalf("after Page Down got selected=%d offset=%d, want 13 and 6", m.selected, m.offset)
+		}
+		updated, _ = m.updateKey(tea.KeyMsg{Type: tea.KeyPgUp})
+		m = updated.(model)
+		if m.selected != 8 || m.offset != 6 {
+			t.Fatalf("after Page Up got selected=%d offset=%d, want 8 and 6", m.selected, m.offset)
+		}
+	})
+
+	t.Run("large files clamps at both ends", func(t *testing.T) {
+		m := model{height: 15, showLargeFiles: true, largeFiles: make([]fileEntry, 4)}
+		updated, _ := m.updateKey(tea.KeyMsg{Type: tea.KeyPgDown})
+		m = updated.(model)
+		if m.largeSelected != 3 || m.largeOffset != 0 {
+			t.Fatalf("after Page Down got selected=%d offset=%d, want 3 and 0", m.largeSelected, m.largeOffset)
+		}
+		updated, _ = m.updateKey(tea.KeyMsg{Type: tea.KeyPgUp})
+		m = updated.(model)
+		if m.largeSelected != 0 || m.largeOffset != 0 {
+			t.Fatalf("after Page Up got selected=%d offset=%d, want 0 and 0", m.largeSelected, m.largeOffset)
+		}
+	})
+}
+
+func TestScrollMarginKeepsLookaheadAndReachesBothEnds(t *testing.T) {
+	// height=16 -> viewport=10, margin=10/4=2, maxOffset=10 for 20 entries.
+	m := model{height: 16, entries: make([]dirEntry, 20)}
+	for step := 1; step < 20; step++ {
+		updated, _ := m.updateKey(tea.KeyMsg{Type: tea.KeyDown})
+		m = updated.(model)
+		if m.selected != step {
+			t.Fatalf("step %d: selected=%d", step, m.selected)
+		}
+		switch {
+		case step <= 7:
+			if m.offset != 0 {
+				t.Fatalf("step %d: scrolled too early, offset=%d", step, m.offset)
+			}
+		case step <= 17:
+			if want := step - 10 + 1 + 2; m.offset != want {
+				t.Fatalf("step %d: offset=%d, want %d for 2-row bottom lookahead", step, m.offset, want)
+			}
+		default:
+			if m.offset != 10 {
+				t.Fatalf("step %d: offset=%d, want clamped maxOffset 10", step, m.offset)
+			}
+		}
+	}
+
+	for step := 18; step >= 0; step-- {
+		updated, _ := m.updateKey(tea.KeyMsg{Type: tea.KeyUp})
+		m = updated.(model)
+		if m.selected != step {
+			t.Fatalf("up step %d: selected=%d", step, m.selected)
+		}
+		switch {
+		case step >= 12:
+			if m.offset != 10 {
+				t.Fatalf("up step %d: scrolled too early, offset=%d", step, m.offset)
+			}
+		case step >= 2:
+			if want := step - 2; m.offset != want {
+				t.Fatalf("up step %d: offset=%d, want %d for 2-row top lookahead", step, m.offset, want)
+			}
+		default:
+			if m.offset != 0 {
+				t.Fatalf("up step %d: offset=%d, want clamped 0", step, m.offset)
+			}
+		}
+	}
+
+	// Tiny viewports shrink the margin so selection never escapes [offset, offset+viewport).
+	for _, height := range []int{7, 8, 9, 10} {
+		tiny := model{height: height, entries: make([]dirEntry, 10)}
+		viewport := calculateViewport(height, false)
+		for range 10 {
+			updated, _ := tiny.updateKey(tea.KeyMsg{Type: tea.KeyDown})
+			tiny = updated.(model)
+			if tiny.selected < tiny.offset || tiny.selected >= tiny.offset+viewport {
+				t.Fatalf("height %d: selected %d escaped [%d, %d)", height, tiny.selected, tiny.offset, tiny.offset+viewport)
+			}
+		}
+	}
+}
+
+func TestAnalyzeViewFits80ColumnTerminal(t *testing.T) {
+	old := time.Now().Add(-400 * 24 * time.Hour)
+	longDir := "/Users/example/Library/Application Support/SomeVeryLongVendorName/NestedCacheFolder"
+
+	assertMaxWidth := func(t *testing.T, label, rendered string, limit int) {
+		t.Helper()
+		for i, line := range strings.Split(ansi.Strip(rendered), "\n") {
+			if w := displayWidth(line); w > limit {
+				t.Fatalf("%s line %d is %d columns (> %d): %q", label, i+1, w, limit, line)
+			}
+		}
+	}
+
+	dirModel := model{
+		path:      longDir,
+		width:     80,
+		height:    24,
+		scanState: scanComplete,
+		totalSize: 6_100_000_000,
+		history:   []historyEntry{{Path: "/Users/example/Library"}},
+		entries: []dirEntry{
+			{Name: "Containers", Path: longDir + "/Containers", Size: 3_500_000_000, IsDir: true, State: scanComplete, LastAccess: old},
+			{Name: "Application Support", Path: longDir + "/Application Support", Size: 1_300_000_000, IsDir: true, State: scanComplete},
+			{Name: "Caches", Path: longDir + "/Caches", Size: 1_300_000_000, IsDir: true, State: scanComplete},
+		},
+		largeFiles: []fileEntry{
+			{Name: "archive-bundle-2026-backup.tar.zst", Path: longDir + "/archive-bundle-2026-backup.tar.zst", Size: 3_500_000_000},
+		},
+	}
+
+	dirView := dirModel.View()
+	assertMaxWidth(t, "80-col directory view", dirView, 80)
+	strippedDir := ansi.Strip(dirView)
+	if !strings.Contains(rowContaining(strippedDir, "Containers"), "3.5 GB") {
+		t.Fatalf("expected uncropped 3.5 GB unit in 80-col directory row:\n%s", strippedDir)
+	}
+
+	largeModel := dirModel
+	largeModel.showLargeFiles = true
+	largeView := largeModel.View()
+	assertMaxWidth(t, "80-col large-files view", largeView, 80)
+	if !strings.Contains(rowContaining(ansi.Strip(largeView), ".tar.zst"), "3.5 GB") {
+		t.Fatalf("expected uncropped 3.5 GB unit in 80-col large-files row:\n%s", ansi.Strip(largeView))
+	}
+
+	overviewModel := model{
+		path:       "/",
+		isOverview: true,
+		width:      80,
+		height:     24,
+		scanState:  scanComplete,
+		totalSize:  3_500_000_000,
+		diskFree:   42_000_000_000,
+		history:    []historyEntry{{Path: "/Users/example"}},
+		entries: []dirEntry{
+			{Name: "User Library", Path: "/Users/example/Library", Size: 3_500_000_000, IsDir: true, State: scanComplete, LastAccess: old},
+		},
+	}
+	assertMaxWidth(t, "80-col overview", overviewModel.View(), 80)
+
+	// Widening reveals the full 24-cell bar, secondary hints, and age markers.
+	dirModel.width = 130
+	wideStripped := ansi.Strip(dirModel.View())
+	if !strings.Contains(wideStripped, ">1yr") || !strings.Contains(wideStripped, "P Preview") || !strings.Contains(wideStripped, "F File") {
+		t.Fatalf("expected wide terminal to reveal age hint and secondary controls:\n%s", wideStripped)
 	}
 }
 
@@ -2445,18 +2646,21 @@ func TestCacheBypassSkipsHomeLibraryOverviewSnapshot(t *testing.T) {
 
 func TestLiveScanStartPreservesEntryFilterBackingList(t *testing.T) {
 	root := t.TempDir()
-	apps := filepath.Join(root, "apps")
+	// The filter matches the whole path too, and the temp root is random: a
+	// query of plain letters ("app") matched a root named ...stubs.jaPpYv and
+	// rendered both rows. An underscore never appears in those names.
+	apps := filepath.Join(root, "my_apps")
 	logs := filepath.Join(root, "logs")
 
 	m := newModel(root, false)
-	m.entryFilter = "app"
+	m.entryFilter = "y_a"
 	_ = m.scanFreshCmd(root)
 	defer m.cancelLiveScan()
 	start := liveScanStartMsg{
 		id:   m.liveScanID,
 		path: root,
 		entries: []dirEntry{
-			{Name: "apps", Path: apps, Size: -1, IsDir: true},
+			{Name: "my_apps", Path: apps, Size: -1, IsDir: true},
 			{Name: "logs", Path: logs, Size: -1, IsDir: true},
 		},
 		events: make(chan liveScanEventMsg),
@@ -5356,5 +5560,34 @@ func TestOverviewSelectionAvoidsHiddenRowsAndEnterIgnoresThem(t *testing.T) {
 	got := entered.(model)
 	if cmd != nil || !got.inOverviewMode() || got.path != "/" {
 		t.Fatalf("enter opened hidden overview row: cmd=%t overview=%t path=%s", cmd != nil, got.inOverviewMode(), got.path)
+	}
+}
+
+func TestDirectoryViewShowsHintsOnMediumWidth(t *testing.T) {
+	oldTime := time.Now().Add(-400 * 24 * time.Hour)
+	for _, width := range []int{90, 100} {
+		m := model{
+			path:      "/Users/test/project",
+			width:     width,
+			height:    24,
+			totalSize: 2000,
+			scanState: scanComplete,
+			entries: []dirEntry{
+				{Name: "node_modules", Path: "/Users/test/project/node_modules", Size: 1000, IsDir: true, State: scanComplete},
+				{Name: "very-long-archive-directory-name-for-layout-check", Path: "/Users/test/project/archive", Size: 1000, IsDir: true, LastAccess: oldTime, State: scanComplete},
+			},
+		}
+		out := m.View()
+		if !strings.Contains(out, "🧹") {
+			t.Fatalf("width=%d missing cleanable hint 🧹:\n%s", width, out)
+		}
+		if !strings.Contains(out, ">1yr") {
+			t.Fatalf("width=%d missing unused hint >1yr:\n%s", width, out)
+		}
+		for line := range strings.SplitSeq(out, "\n") {
+			if w := displayWidth(line); w > width {
+				t.Fatalf("width=%d line exceeds width (%d > %d): %q", width, w, width, line)
+			}
+		}
 	}
 }

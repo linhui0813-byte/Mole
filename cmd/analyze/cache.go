@@ -38,7 +38,8 @@ import (
 // v12: traversal stops at mount points, so v11 totals can include mounted volumes.
 // v13: the Home and old-Downloads overview totals stop at mount points too.
 // v14: Home totals deduplicate hardlinks across immediate children.
-const cacheSchemaVersion = 14
+// v15: directory entries containing shared file identities are not reused.
+const cacheSchemaVersion = 15
 
 type overviewSizeSnapshot struct {
 	Size          int64     `json:"size"`
@@ -290,6 +291,10 @@ func persistOverviewSnapshotLocked() error {
 func loadOverviewCachedMeasurement(path string) (int64, scanState, error) {
 	if path == "" {
 		return 0, scanComplete, fmt.Errorf("empty path")
+	}
+	// Both cache tiers store the whole folder. Old Downloads needs an age-filtered scan.
+	if isOldDownloadsOverviewPath(path) {
+		return 0, scanComplete, os.ErrNotExist
 	}
 	if snapshot, state, err := loadStoredOverviewMeasurement(path); err == nil {
 		return snapshot, state, nil
@@ -683,7 +688,7 @@ func loadStaleCacheFromDisk(path string) (*cacheEntry, error) {
 }
 
 func saveCacheToDiskWithOptions(publication *scanPublication, path string, result scanResult, needsRefresh bool) error {
-	if !result.persistable() {
+	if result.hasSharedFiles || !result.persistable() {
 		return nil
 	}
 	if err := publication.ctx.Err(); err != nil {
@@ -850,6 +855,9 @@ func removeOverviewSnapshots(paths ...string) {
 func (m *model) startOverviewPrefetch(ctx context.Context) {
 	jobs := make(map[string]*scanPublication)
 	for _, entry := range createOverviewEntries() {
+		if isOldDownloadsOverviewPath(entry.Path) {
+			continue
+		}
 		if size, err := loadStoredOverviewSize(entry.Path); err == nil && size > 0 {
 			continue
 		}

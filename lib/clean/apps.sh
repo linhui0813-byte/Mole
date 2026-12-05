@@ -67,7 +67,7 @@ clean_ds_store_tree() {
             fi
             local preview_size_kb=$(((size + 1023) / 1024))
             local preview_rc=0
-            record_dry_run_cleanup_target "$ds_file" "$preview_size_kb" 1 true || preview_rc=$?
+            mole_record_user_sink_dry_run_target "$ds_file" "$preview_size_kb" 1 true || preview_rc=$?
             if mole_rc_timeout_or_signal "$preview_rc"; then
                 delete_rc=$preview_rc
                 break
@@ -789,7 +789,7 @@ scan_installed_apps() {
         if [[ -s "$scan_tmp_dir/scan_failures.list" ]]; then
             local raw_failure_detail=""
             raw_failure_detail=$(head -1 "$scan_tmp_dir/scan_failures.list")
-            MOLE_APP_SCAN_FAILURE_DETAIL=$(mole_terminal_safe_text "${raw_failure_detail/#$HOME/~}")
+            MOLE_APP_SCAN_FAILURE_DETAIL=$(mole_terminal_safe_text "$(mole_tilde_path "$raw_failure_detail")")
             local failed_bundle_path=""
             while IFS= read -r failed_bundle_path; do
                 [[ -n "$failed_bundle_path" ]] || continue
@@ -1402,8 +1402,19 @@ _orphan_service_vendor_protected() {
     for identity in "$@"; do
         [[ -n "$identity" ]] || continue
         mole_ascii_lowercase identity "$identity"
+        # The second and third rows are the vendors uninstall sends to their own
+        # uninstallers, as Mole Mac's startup markers list them (2026-11-27):
+        # Avast and AVG by their hub ids, since a bare "avast" would cover Avast
+        # Secure Browser; Trend Micro and Cisco by product id, so Cleaner One
+        # Pro and Webex are judged like any other app.
         for token in mdm jamf crowdstrike sentinelone carbonblack defender eset sophos \
-            littlesnitch tailscale wireguard protonvpn nordvpn mullvad surge clash mihomo; do
+            littlesnitch tailscale wireguard protonvpn nordvpn mullvad surge clash mihomo \
+            puppetlabs puppethelper com.puppet. com.google.santa com.northpolesec.santa \
+            com.objective-see. kandji mosyle addigy com.microsoft.intune malwarebytes \
+            com.avast.aafm com.avast.avast com.avast.hub com.avg.hub avgantivirus \
+            kaspersky intego com.trendmicro.tmsm com.trendmicro.icore com.alibaba.security. \
+            teamviewer com.sentinel-labs. com.paloaltonetworks. com.cisco.anyconnect \
+            com.cisco.secureclient; do
             [[ "$identity" == *"$token"* ]] && return 0
         done
     done
@@ -1439,6 +1450,7 @@ clean_orphaned_system_services() {
     start_section_spinner "Scanning orphaned system services..."
 
     local orphaned_count=0
+    local orphan_spotlight_answers=""
     local -a orphaned_files=()
     local -a orphaned_identities=()
     local -a orphaned_parents=()
@@ -1583,24 +1595,27 @@ clean_orphaned_system_services() {
         [[ $plist_probe_rc -eq 0 ]] || return 1
 
         [[ -z "$value" ]] && return 1
-        [[ "$value" != /* ]] && return 1
+        [[ "$value" != /* ]] && return 2
 
         printf '%s\n' "$value"
     }
 
-    # Read the program binary from a plist (Program or ProgramArguments[0]).
+    # Read the program binary from a plist. launchd runs Program when it is
+    # present and uses ProgramArguments[0] only without it, so a Program that
+    # is not an absolute path returns 2 instead of falling back to argv[0].
     # Prints the path; returns 1 if no usable absolute Program key found.
     _plist_binary_path() {
         local plist="$1"
         local binary=""
         local binary_probe_rc=0
-        binary=$(_plist_program_value "$plist" "ProgramArguments:0") || binary_probe_rc=$?
+        binary=$(_plist_program_value "$plist" "Program") || binary_probe_rc=$?
         if mole_rc_timeout_or_signal "$binary_probe_rc"; then
             return "$binary_probe_rc"
         fi
+        [[ $binary_probe_rc -eq 2 ]] && return 2
         if [[ -z "$binary" ]]; then
             binary_probe_rc=0
-            binary=$(_plist_program_value "$plist" "Program") || binary_probe_rc=$?
+            binary=$(_plist_program_value "$plist" "ProgramArguments:0") || binary_probe_rc=$?
             if mole_rc_timeout_or_signal "$binary_probe_rc"; then
                 return "$binary_probe_rc"
             fi
@@ -1640,6 +1655,63 @@ clean_orphaned_system_services() {
                 ;;
         esac
         return 1
+    }
+
+    # 0 when no installed app claims a live helper and Spotlight could have
+    # found one outside the scanned roots; 1 when an app claims it or that
+    # cannot be ruled out. A Spotlight that cannot find Finder answers no
+    # bundle-id query, so its miss proves nothing (asked once per run).
+    # Statuses of 128 and above are signals and are passed on.
+    # A service named after an installed app is that app's: the label itself,
+    # then each reverse-DNS prefix down to three parts
+    # (com.bjango.istatmenus.agent, com.bjango.istatmenus). An update that
+    # moved the program left iStat Menus' agent reading as an orphan while the
+    # app ran (#2111). The answer comes from one installed-app list, read on
+    # the first question of a run (warm from the App leftovers step), because
+    # asking the resolver per prefix cost over a second each and spent the
+    # section's budget. Returns 0 when an app owns the label or the list could
+    # not be read, 1 when none does, and a signal status as it came.
+    local orphan_app_index=""
+    local orphan_app_index_state=""
+    _orphan_service_label_has_installed_app() {
+        local label="$1"
+        if [[ -z "${orphan_app_index_state:-}" ]]; then
+            orphan_app_index_state="unavailable"
+            local index_rc=0
+            if orphan_app_index=$(create_temp_file 2> /dev/null); then
+                scan_installed_apps "$orphan_app_index" > /dev/null 2>&1 || index_rc=$?
+                [[ $index_rc -ge 128 ]] && return "$index_rc"
+                # A scan that succeeded is complete by its own contract, as
+                # the App leftovers step reads it.
+                [[ $index_rc -ne 0 ]] || orphan_app_index_state="ready"
+            fi
+        fi
+        [[ "${orphan_app_index_state:-}" == "ready" ]] || return 0
+        while :; do
+            LC_ALL=C grep -Fxqi -- "$label" "${orphan_app_index:-}" 2> /dev/null && return 0
+            label="${label%.*}"
+            [[ "$label" == *.*.* ]] || return 1
+        done
+    }
+
+    _live_helper_app_ruled_out() {
+        local helper_bundle_id="$1"
+        local label_owner_rc=0
+        _orphan_service_label_has_installed_app "$helper_bundle_id" || label_owner_rc=$?
+        [[ $label_owner_rc -ge 128 ]] && return "$label_owner_rc"
+        [[ $label_owner_rc -eq 1 ]] || return 1
+        local resolver_rc=0
+        bundle_has_installed_app "$helper_bundle_id" \
+            "$service_cleanup_deadline" || resolver_rc=$?
+        [[ $resolver_rc -ge 128 ]] && return "$resolver_rc"
+        [[ $resolver_rc -eq 1 ]] || return 1
+        if [[ -z "${orphan_spotlight_answers:-}" ]]; then
+            local spotlight_rc=0
+            mole_spotlight_answers_bundle_queries "$service_cleanup_deadline" || spotlight_rc=$?
+            [[ $spotlight_rc -ge 128 ]] && return "$spotlight_rc"
+            orphan_spotlight_answers=$([[ $spotlight_rc -eq 0 ]] && echo yes || echo no)
+        fi
+        [[ "${orphan_spotlight_answers:-}" == "yes" ]]
     }
 
     # Generic plist orphan check: returns 0 if the plist is orphaned.
@@ -1756,12 +1828,11 @@ clean_orphaned_system_services() {
                 # as "parent app gone" and a live KeepAlive daemon was offered.
                 [[ "$helper_bundle_id" =~ ^(com|org|net|io)\. ]] || return 1
                 local helper_resolver_rc=0
-                bundle_has_installed_app "$helper_bundle_id" \
-                    "$service_cleanup_deadline" || helper_resolver_rc=$?
-                if [[ $helper_resolver_rc -eq 0 ]]; then
-                    return 1 # Parent app still installed, plist is healthy
-                elif [[ $helper_resolver_rc -ge 128 ]]; then
+                _live_helper_app_ruled_out "$helper_bundle_id" || helper_resolver_rc=$?
+                if [[ $helper_resolver_rc -ge 128 ]]; then
                     return "$helper_resolver_rc"
+                elif [[ $helper_resolver_rc -ne 0 ]]; then
+                    return 1 # Parent app installed or not ruled out, plist is healthy
                 fi
                 # Parent app is gone; only a vendor's signed helper is orphaned.
                 local helper_signed_rc=0
@@ -1778,6 +1849,17 @@ clean_orphaned_system_services() {
 
         # If the binary is in a package-manager / system path, skip.
         _is_package_managed_binary "$binary" && return 1
+
+        # The program is gone, but an installed app the label names still owns
+        # the registration. Only the installed-app list answers here: an
+        # unanswering Spotlight must not hide every orphan whose program is
+        # missing.
+        local label_owner_rc=0
+        _orphan_service_label_has_installed_app "$bundle_id" || label_owner_rc=$?
+        [[ $label_owner_rc -eq 1 ]] || {
+            [[ $label_owner_rc -ge 128 ]] && return "$label_owner_rc"
+            return 1
+        }
 
         return 0 # orphaned
     }
@@ -1836,6 +1918,12 @@ clean_orphaned_system_services() {
         orphaned_count=$((orphaned_count + 1))
     }
 
+    # Every helper asks about every registration at preview and removal.
+    # Re-reading each unchanged plist repeatedly exhausted the section's
+    # 60-second budget (#2130), so memoize conclusive, stable reads per run.
+    _ORPHAN_REFERENCE_MEMO_KEYS=()
+    _ORPHAN_REFERENCE_MEMO_VALUES=()
+
     # Returns 0 only after a complete, bounded scan proves that no surviving
     # LaunchDaemon or LaunchAgent references this helper. A plist removal and
     # its Program helper form one cleanup family: if the registration survives,
@@ -1845,6 +1933,11 @@ clean_orphaned_system_services() {
         local deadline="$2"
         local service_cleanup_deadline="$deadline"
         local reference_scan_file=""
+        local helper_identity=""
+        # A same-size rewrite can keep the same whole-second mtime. A
+        # symlink's metadata does not describe what PlistBuddy reads.
+        local registration_stat_format='%d:%i:%Fm:%Fc:%z:%HT'
+        local regular_registration_identity='^[0-9]+:[0-9]+:-?[0-9]+\.[0-9]{9}:-?[0-9]+\.[0-9]{9}:[0-9]+:Regular File$'
 
         if ! reference_scan_file=$(create_temp_file 2> /dev/null); then
             return 2
@@ -1884,16 +1977,32 @@ clean_orphaned_system_services() {
                 fi
                 local referenced_binary=""
                 local binary_rc=0
-                referenced_binary=$(_plist_binary_path "$plist") || binary_rc=$?
+                local memo_key="" memo_identity="" memo_index=0 memo_hit=false
+                memo_identity=$(LC_ALL=C "$STAT_BSD" -f "$registration_stat_format" "$plist" 2> /dev/null) || memo_identity=""
+                # Only reuse a regular file with a subsecond change time.
+                if [[ "$memo_identity" =~ $regular_registration_identity &&
+                    ! "$memo_identity" =~ \.000000000:[0-9]+:Regular\ File$ ]]; then
+                    memo_key="$plist|$memo_identity"
+                    for ((memo_index = 0; memo_index < ${#_ORPHAN_REFERENCE_MEMO_KEYS[@]}; memo_index++)); do
+                        if [[ "${_ORPHAN_REFERENCE_MEMO_KEYS[memo_index]}" == "$memo_key" ]]; then
+                            referenced_binary="${_ORPHAN_REFERENCE_MEMO_VALUES[memo_index]}"
+                            memo_hit=true
+                            break
+                        fi
+                    done
+                fi
+                if [[ "$memo_hit" == "true" ]]; then
+                    [[ -n "$referenced_binary" ]] || continue
+                else
+                    referenced_binary=$(_plist_binary_path "$plist") || binary_rc=$?
+                fi
                 if mole_rc_timeout_or_signal "$binary_rc"; then
                     reference_scan_rc=$binary_rc
                     break
                 fi
                 if [[ $binary_rc -ne 0 ]]; then
-                    # Distinguish a valid plist with no absolute Program from a
-                    # read failure. Re-read the key after proving the document
-                    # parses so a transient failed probe cannot become absence
-                    # evidence. Any still-inconclusive document keeps helpers.
+                    # A readable plist can lack an absolute program. Retry
+                    # the keys after proving the document can be read.
                     local readable_rc=0
                     _plist_document_is_readable "$plist" || readable_rc=$?
                     if mole_rc_timeout_or_signal "$readable_rc"; then
@@ -1912,16 +2021,30 @@ clean_orphaned_system_services() {
                     elif [[ $binary_rc -ne 0 && $binary_rc -ne 1 ]]; then
                         reference_scan_rc=2
                         break
-                    elif [[ $binary_rc -eq 1 ]]; then
-                        continue
                     fi
                 fi
-
-                if [[ "$referenced_binary" == "$helper" ]] ||
-                    [[ "$(mole_path_identity "$referenced_binary")" == "$(mole_path_identity "$helper")" ]]; then
-                    reference_scan_rc=1
-                    break
+                if [[ "$memo_hit" != "true" && -n "$memo_key" ]]; then
+                    local confirmed_identity=""
+                    confirmed_identity=$(LC_ALL=C "$STAT_BSD" -f "$registration_stat_format" "$plist" 2> /dev/null) || confirmed_identity=""
+                    if [[ "$confirmed_identity" != "$memo_identity" ]]; then
+                        reference_scan_rc=2
+                        break
+                    fi
+                    _ORPHAN_REFERENCE_MEMO_KEYS+=("$memo_key")
+                    _ORPHAN_REFERENCE_MEMO_VALUES+=("$referenced_binary")
                 fi
+
+                [[ -n "$referenced_binary" ]] || continue
+                if [[ "$referenced_binary" != "$helper" ]]; then
+                    # Share a confirmed inode within this scan. Retry a path
+                    # fallback so a later alias can still match the helper.
+                    if [[ "$helper_identity" != inode:* ]]; then
+                        helper_identity=$(mole_path_identity "$helper")
+                    fi
+                    [[ "$(mole_path_identity "$referenced_binary")" == "$helper_identity" ]] || continue
+                fi
+                reference_scan_rc=1
+                break
             done < "$reference_scan_file"
 
             [[ $reference_scan_rc -eq 0 ]] || break
@@ -1963,12 +2086,11 @@ clean_orphaned_system_services() {
                 break
             done
             local helper_resolver_rc=0
-            bundle_has_installed_app "$bundle_id" \
-                "$service_cleanup_deadline" || helper_resolver_rc=$?
-            if [[ $helper_resolver_rc -eq 0 ]]; then
-                return 1
-            elif [[ $helper_resolver_rc -ge 128 ]]; then
+            _live_helper_app_ruled_out "$bundle_id" || helper_resolver_rc=$?
+            if [[ $helper_resolver_rc -ge 128 ]]; then
                 return "$helper_resolver_rc"
+            elif [[ $helper_resolver_rc -ne 0 ]]; then
+                return 1
             fi
             [[ $SECONDS -lt $service_cleanup_deadline ]] || return 124
 
@@ -2161,12 +2283,11 @@ clean_orphaned_system_services() {
                 # is installed. See #733.
                 if [[ "$bundle_id" =~ ^(com|org|net|io)\. ]]; then
                     local helper_resolver_rc=0
-                    bundle_has_installed_app "$bundle_id" \
-                        "$service_cleanup_deadline" || helper_resolver_rc=$?
+                    _live_helper_app_ruled_out "$bundle_id" || helper_resolver_rc=$?
                     if [[ $helper_resolver_rc -ge 128 ]]; then
                         service_scan_status=$helper_resolver_rc
                         break
-                    elif [[ $helper_resolver_rc -eq 1 ]]; then
+                    elif [[ $helper_resolver_rc -eq 0 ]]; then
                         # Judge the binary itself; a helper-root .plist follows
                         # its same-named binary when that binary is present.
                         local helper_binary="$helper"
@@ -2300,6 +2421,19 @@ clean_orphaned_system_services() {
                 continue
             fi
             if [[ "$DRY_RUN" == "true" ]]; then
+                # The real run's sink validates the path once more without
+                # uninstall mode, counts a protected refusal and removes nothing
+                # on any other; ask the same question here so the preview never
+                # lists a file the real run keeps (#2140).
+                if ! validate_path_for_deletion "$orphan_file"; then
+                    if should_protect_path "$orphan_file"; then
+                        debug_log "Skipping protected orphaned service: $orphan_file"
+                        skipped_protected_count=$((skipped_protected_count + 1))
+                    else
+                        debug_log "Keeping orphaned service the removal would refuse: $orphan_file"
+                    fi
+                    continue
+                fi
                 debug_log "[DRY RUN] Would remove orphaned service: $orphan_file"
                 local orphan_size_kb=0
                 local orphan_size_rc=0

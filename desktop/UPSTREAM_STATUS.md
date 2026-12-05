@@ -1,20 +1,38 @@
 # Upstream integration status
 
-Reviewed on 2026-11-20.
+Reviewed on 2026-12-05.
 
 - Source: **Mole CLI (macOS)**, `tw93/Mole`, commit
-  `3fd0005ed71ce6df1a9e837a1b8f493dbad242f6`.
+  `bb9155271fb59871fee4687550415fb4119b4dd7`.
 - Source entry points: the collectors in `cmd/status/`, traversal and JSON
   contracts in `cmd/analyze/`, plus `bin/clean.sh` and its shared protection and
   Trash helpers for the separate Clean and Analyze action adapters.
 - Destination: the independent local dashboard in `desktop/`, branch
   `native-dashboard` of `linhui0813-byte/Mole`.
 - Synchronization: **Implemented**. All tracked files outside `desktop/` match
-  the pinned upstream snapshot except the marked dashboard delivery policy
-  appended to `AGENTS.md`. The upstream instructions remain intact, and the
-  guard rejects changes to them. Fork-specific code and compatibility work stay
-  in `desktop/`.
+  the pinned upstream snapshot. The fork policy lives in [desktop/AGENTS.md](AGENTS.md)
+  so the root guidance fits the upstream budget and the build can enforce exact
+  parity. Fork-specific code and compatibility work stay in `desktop/`.
 - The delivery target is the local development build of the independent dashboard.
+
+## Verification of the 2026-12-05 snapshot
+
+- The pin brings in 250 upstream commits. The dashboard builds against the
+  existing collector, Analyze, Clean, and uninstall interfaces.
+- Upstream isolation, the dashboard Go race tests, and the Analyze, Analyze
+  actions, uninstall, and live metrics Swift contracts passed. The signed
+  preview matched all 46 bundled upstream files. Packaged Analyze and disposable
+  uninstall checks passed, and the collector returned three live snapshots
+  with a complete process sample.
+- The full repository suite passed from the regular checkout with Python 3.12.
+  It covered Bats, Go build and tests, module loading, integration, and installation.
+- Repository checks passed with the Go vet fallback and upstream Windows
+  `d8d5638f` for the published skill audit. The fork's Windows ref
+  `51f4e136` lacks commands already documented in the upstream skill, so the
+  audit using the fork ref reports that branch lag.
+- [Upstream synchronization records](../SYNC.md#2026-12-05-pre-release-audit-sync-all-three-clis)
+  own platform parity. The Linux consumer at `2dbfea3e` includes the shared
+  Analyze cache and layout safeguards and retains the Coursier and PDM caches.
 
 ## Verification of the 2026-11-20 snapshot
 

@@ -1531,6 +1531,9 @@ EOF
         should_protect_path '$HOME/Library/Caches/Cypress/13.6.0/Cypress.app' || exit 1
         should_protect_path '$HOME/.cache/puppeteer' || exit 1
         should_protect_path '$HOME/.cache/puppeteer/chrome-headless-shell/mac_arm-156.0.8078.47/chrome-headless-shell' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier/arc/https/github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%252B9/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13_9.tar.gz/jdk-21.0.13+9/Contents/Home/bin/java' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.16/scala-library-2.13.16.jar' || exit 1
         should_protect_path '$HOME/Library/Caches/com.apple.homed/state'
         should_protect_path '$HOME/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite'
         should_protect_path '$HOME/Library/Preferences/com.paceap.eden.iLokLicenseManager.plist'
@@ -1539,6 +1542,36 @@ EOF
         should_protect_data 'com.native-instruments.NativeAccess'
         ! should_protect_path '$HOME/Library/Application Support/Example/Cache/item'
     "
+    [ "$status" -eq 0 ]
+}
+
+@test "should_protect_path keeps Playwright MCP profiles but lets their cache leaves go" {
+    run /bin/bash -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        mcp='$HOME/Library/Caches/ms-playwright-mcp'
+        should_protect_path \"\$mcp\" || exit 1
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4\" || exit 2
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cookies\" || exit 3
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Local Storage/leveldb/000003.log\" || exit 4
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cache\" || exit 5
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/x/Default/Cache/data\" || exit 6
+        should_protect_path '$HOME/Library/Caches/ms-playwright-go/1.52.0/node' || exit 7
+        should_protect_path '$HOME/Library/Caches/ms-playwright/chromium-1248' || exit 8
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cache/Cache_Data\" || exit 9
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Code Cache/js\" || exit 10
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/GPUCache/data_0\" || exit 11
+    "
+    [ "$status" -eq 0 ]
+}
+
+@test "default whitelist keeps Playwright browsers without hiding Playwright MCP caches" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+WHITELIST_PATTERNS=("${DEFAULT_WHITELIST_PATTERNS[@]}")
+is_path_whitelisted "$HOME/Library/Caches/ms-playwright/chromium-1248" || exit 1
+! is_path_whitelisted "$HOME/Library/Caches/ms-playwright-mcp/mcp-chrome-1a2b3c4/Default/Cache/Cache_Data" || exit 2
+EOF
     [ "$status" -eq 0 ]
 }
 
@@ -1982,6 +2015,41 @@ SCRIPT
     [ ! -s "$target_dir/trace.txt" ] || return 1
     [ -f "$target_dir/file1.log" ] || return 1
     [ -f "$target_dir/file2.log" ] || return 1
+}
+
+@test "a labeled safe_find_delete shows one row and counts it in the preview and a real run" {
+    local target_dir="$TEST_DIR/find-labeled"
+    mkdir -p "$target_dir"
+    printf 'old log\n' > "$target_dir/a.log"
+    printf 'old log\n' > "$target_dir/b.log"
+    printf 'new log\n' > "$target_dir/new.log"
+    touch -t 202601010000 "$target_dir/a.log" "$target_dir/b.log"
+
+    local mode
+    for mode in dry real; do
+        run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" MODE="$mode" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+if [[ "$MODE" == dry ]]; then
+    export MOLE_DRY_RUN=1
+    DRY_RUN=true
+fi
+safe_remove() { printf 'REMOVE:%s\n' "${1##*/}"; }
+rc=0
+safe_find_delete "$TARGET_DIR" "*.log" 7 f "Old test logs" || rc=$?
+printf 'RC=%s FILES=%s ROWS=%s\n' "$rc" "$files_cleaned" "$total_items"
+SCRIPT
+        [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+        [[ "$output" == *"Old test logs"* ]] || { echo "$output"; return 1; }
+        [[ "$output" == *"RC=0 FILES=2 ROWS=1"* ]] || { echo "$output"; return 1; }
+        [[ "$output" != *"REMOVE:new.log"* ]] || return 1
+        if [[ "$mode" == dry ]]; then
+            [[ "$output" != *"REMOVE:"* ]] || return 1
+        else
+            [[ "$output" == *"REMOVE:a.log"* && "$output" == *"REMOVE:b.log"* ]] || { echo "$output"; return 1; }
+        fi
+    done
 }
 
 @test "the V1.36.3 aged sweep of ~/.claude/projects keeps every transcript folder" {
@@ -3195,6 +3263,71 @@ assert sessions[0]["actions"]["removed"] == 2, sessions
 '
 }
 
+@test "safe_sudo_find_delete reports the size of the batch files the worker removed (#2092)" {
+    local target_dir="$TEST_DIR/sudo-batch-size-target"
+    mkdir -p "$target_dir"
+    /usr/bin/head -c 8192 /dev/urandom > "$target_dir/kept.log"
+    /usr/bin/head -c 20480 /dev/urandom > "$target_dir/gone.log"
+    touch "$target_dir/whitelisted.log"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+_mole_privileged_path_has_mutable_ancestor() { return 1; }
+WHITELIST_PATTERNS=("$TARGET_DIR/whitelisted.log")
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "${1:-}" in
+        true) return 0 ;;
+        test)
+            shift
+            command test "$@"
+            ;;
+        find)
+            printf '%s\0' "$TARGET_DIR/kept.log" "$TARGET_DIR/gone.log" "$TARGET_DIR/whitelisted.log"
+            ;;
+        xargs)
+            # The worker keeps kept.log, as it does when an identity changed,
+            # and confirms gone.log, so a size taken by position is wrong.
+            local record rest path
+            while IFS= read -r -d '' record; do
+                rest=${record#*:}
+                rest=${rest#*:}
+                path=${rest#*:}
+                [[ "$path" != */kept.log ]] || continue
+                /bin/rm -f -- "$path" || return 1
+                printf '%s\0' "$path"
+            done
+            ;;
+        *) "$@" ;;
+    esac
+}
+kept_kb=$(du -sk "$TARGET_DIR/kept.log" | awk '{print $1}')
+expected_kb=$(du -sk "$TARGET_DIR/gone.log" | awk '{print $1}')
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" "1" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\nEXPECTED_KB=%s\nKEPT_KB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}" \
+    "$expected_kb" "$kept_kb"
+[[ -e "$TARGET_DIR/kept.log" ]] && echo "KEPT_SURVIVED" || echo "KEPT_REMOVED"
+[[ -e "$TARGET_DIR/gone.log" ]] && echo "GONE_SURVIVED" || echo "GONE_REMOVED"
+SCRIPT
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # One of two batched files is confirmed, so the batch reports status 1.
+    [[ "$output" == *"RC=1"* ]] || return 1
+    [[ "$output" == *"COUNT=1"* ]] || return 1
+    [[ "$output" == *"KEPT_SURVIVED"* ]] || return 1
+    [[ "$output" == *"GONE_REMOVED"* ]] || return 1
+    local kb expected_kb kept_kb
+    kb=$(printf '%s\n' "$output" | sed -n 's/^KB=//p')
+    expected_kb=$(printf '%s\n' "$output" | sed -n 's/^EXPECTED_KB=//p')
+    kept_kb=$(printf '%s\n' "$output" | sed -n 's/^KEPT_KB=//p')
+    [[ "$expected_kb" =~ ^[0-9]+$ && "$expected_kb" != "$kept_kb" ]] || return 1
+    [ "$kb" = "$expected_kb" ]
+}
+
 @test "safe_sudo_find_delete reports a failed batch without logging REMOVED" {
     local target_dir="$TEST_DIR/sudo-batch-lapsed"
     local script="$TEST_DIR/sudo-batch-lapsed-test.sh"
@@ -3461,6 +3594,134 @@ SCRIPT
     [[ "$output" != *"PRIVILEGED_DELETE"* ]] || return 1
     [[ "$output" != *"SUDO:-n xargs"* ]] || return 1
     [[ "$output" != *"SUDO:-n rm"* ]] || return 1
+}
+
+@test "safe_sudo_find_delete reports the size it removes below a user-writable parent (#2092)" {
+    local target_dir="$TEST_DIR/sudo-mutable-size"
+    local script="$TEST_DIR/sudo-mutable-size-test.sh"
+    mkdir -p "$target_dir"
+    /usr/bin/head -c 12288 /dev/urandom > "$target_dir/old.log"
+
+    cat > "$script" <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+sudo() {
+    [[ "${1:-}" == "-n" ]] || return 99
+    shift
+    case "${1:-}" in
+        test)
+            shift
+            command test "$@"
+            ;;
+        find) printf '%s\0' "$TARGET_DIR/old.log" ;;
+        xargs | rm)
+            echo "PRIVILEGED_DELETE"
+            return 99
+            ;;
+        *) "$@" ;;
+    esac
+}
+expected_kb=$(du -sk "$TARGET_DIR/old.log" | awk '{print $1}')
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\nEXPECTED_KB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}" "$expected_kb"
+[[ -e "$TARGET_DIR/old.log" ]] && echo "TARGET_SURVIVED" || echo "TARGET_REMOVED"
+SCRIPT
+    chmod +x "$script"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc "$script"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=0"* ]] || return 1
+    [[ "$output" == *"COUNT=1"* ]] || return 1
+    [[ "$output" == *"TARGET_REMOVED"* ]] || return 1
+    [[ "$output" != *"PRIVILEGED_DELETE"* ]] || return 1
+    local kb expected_kb
+    kb=$(printf '%s\n' "$output" | sed -n 's/^KB=//p')
+    expected_kb=$(printf '%s\n' "$output" | sed -n 's/^EXPECTED_KB=//p')
+    [[ "$expected_kb" =~ ^[0-9]+$ && $expected_kb -gt 0 ]] || return 1
+    [ "$kb" = "$expected_kb" ]
+}
+
+@test "safe_sudo_find_delete stops on a signal while sizing below a user-writable parent (#2092)" {
+    local target_dir="$TEST_DIR/sudo-mutable-size-signal"
+    local script="$TEST_DIR/sudo-mutable-size-signal-test.sh"
+    local fake_stat="$TEST_DIR/fake-stat-signal"
+    mkdir -p "$target_dir"
+    printf 'log\n' > "$target_dir/old.log"
+    cat > "$fake_stat" <<'STAT'
+#!/bin/bash
+[[ "${1:-}" == "-f%b" ]] && exit 130
+exec /usr/bin/stat "$@"
+STAT
+    chmod +x "$fake_stat"
+
+    cat > "$script" <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+STAT_BSD="$FAKE_STAT"
+sudo() {
+    [[ "${1:-}" == "-n" ]] || return 99
+    shift
+    case "${1:-}" in
+        test) shift; command test "$@" ;;
+        find) printf '%s\0' "$TARGET_DIR/old.log" ;;
+        xargs | rm) echo "PRIVILEGED_DELETE"; return 99 ;;
+        *) "$@" ;;
+    esac
+}
+safe_remove() { echo "SAFE_REMOVE_CALLED"; return 0; }
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}"
+SCRIPT
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" FAKE_STAT="$fake_stat" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc "$script"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=130"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"COUNT=0"* && "$output" == *"KB=0"* ]] || return 1
+    [[ "$output" != *"SAFE_REMOVE_CALLED"* && "$output" != *"PRIVILEGED_DELETE"* ]] || return 1
+    [[ -e "$target_dir/old.log" ]]
+}
+
+@test "safe_sudo_find_delete adds no size for a file it could not remove below a user-writable parent (#2092)" {
+    local target_dir="$TEST_DIR/sudo-mutable-size-refused"
+    local script="$TEST_DIR/sudo-mutable-size-refused-test.sh"
+    mkdir -p "$target_dir"
+    /usr/bin/head -c 12288 /dev/urandom > "$target_dir/old.log"
+
+    cat > "$script" <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+sudo() {
+    [[ "${1:-}" == "-n" ]] || return 99
+    shift
+    case "${1:-}" in
+        test) shift; command test "$@" ;;
+        find) printf '%s\0' "$TARGET_DIR/old.log" ;;
+        xargs | rm) echo "PRIVILEGED_DELETE"; return 99 ;;
+        *) "$@" ;;
+    esac
+}
+safe_remove() { return 1; }
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}"
+SCRIPT
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc "$script"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"COUNT=0"* && "$output" == *"KB=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"PRIVILEGED_DELETE"* ]] || return 1
+    [[ -e "$target_dir/old.log" ]]
 }
 
 @test "safe_sudo_find_delete treats a user-owned 0555 parent as mutable" {

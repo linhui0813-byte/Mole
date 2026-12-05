@@ -99,11 +99,10 @@ type scanResult struct {
 	LargeFiles []fileEntry
 	TotalSize  int64
 	TotalFiles int64
-	// dedupedHardlink is true when a hardlinked file in this subtree was
-	// counted as zero because another link was seen earlier in the same
-	// scan. Such a result is scan-order dependent and must not be written
-	// to the on-disk cache. In-memory only; never serialized to cacheEntry.
-	dedupedHardlink bool
+	// hasSharedFiles means this tree encountered a hardlink or a fully
+	// shared clone. Its size depends on identities tracked by this scan,
+	// which a directory cache cannot replay for sibling directories.
+	hasSharedFiles bool
 	// transientFailure is true when some coverage was lost to a failure that
 	// may not recur (see isPermissionFailure). Such a partial result is never
 	// persisted and is always refreshed; a partial result lost only to
@@ -242,6 +241,7 @@ type model struct {
 	largeSelected       int
 	largeOffset         int
 	overviewSizeCache   map[string]int64
+	oldDownloadsSize    map[string]int64 // Old Downloads' 90-day size, never the whole folder's
 	overviewScanning    bool
 	overviewScanningSet map[string]*scanPublication // Track active measurements by identity
 	cachePublications   map[string]*scanPublication
@@ -318,16 +318,25 @@ func (m *model) hydrateOverviewEntries() {
 		m.overviewSizeCache = make(map[string]int64)
 	}
 	for i := range m.entries {
-		if size, ok := m.overviewSizeCache[m.entries[i].Path]; ok {
+		path := m.entries[i].Path
+		// Browsing Downloads puts the whole folder's size in overviewSizeCache,
+		// so the age-filtered size has a map of its own.
+		if isOldDownloadsOverviewPath(path) {
+			if size, ok := m.oldDownloadsSize[path]; ok {
+				m.entries[i].Size = size
+			}
+			continue
+		}
+		if size, ok := m.overviewSizeCache[path]; ok {
 			m.entries[i].Size = size
 			continue
 		}
-		if size, state, err := loadOverviewCachedMeasurement(m.entries[i].Path); err == nil {
+		if size, state, err := loadOverviewCachedMeasurement(path); err == nil {
 			m.entries[i].Size = size
 			m.entries[i].State = state
 			// The in-memory map holds sizes only, so it keeps complete ones.
 			if state == scanComplete {
-				m.overviewSizeCache[m.entries[i].Path] = size
+				m.overviewSizeCache[path] = size
 			}
 		}
 	}
@@ -359,6 +368,26 @@ func (m *model) ensureVisibleOverviewSelection() {
 	}
 }
 
+func scrollMargin(viewport int) int {
+	return min(max(viewport, 0)/4, 4)
+}
+
+func adjustScrollOffset(offset, selected, count, viewport int) int {
+	if count <= 0 || viewport <= 0 {
+		return 0
+	}
+	maxOffset := max(count-viewport, 0)
+	offset = min(max(offset, 0), maxOffset)
+	margin := scrollMargin(viewport)
+	if top := selected - margin; offset > top {
+		offset = max(top, 0)
+	}
+	if bottom := selected - viewport + 1 + margin; offset < bottom {
+		offset = min(bottom, maxOffset)
+	}
+	return offset
+}
+
 func (m *model) moveEntrySelection(delta int) {
 	if len(m.entries) == 0 || (delta != -1 && delta != 1) {
 		return
@@ -374,15 +403,8 @@ func (m *model) moveEntrySelection(delta int) {
 	}
 	m.noteLiveCursorMove()
 	m.selected = next
-	if delta < 0 {
-		if m.selected < m.offset {
-			m.offset = m.selected
-		}
-		return
-	}
-	viewport := calculateViewport(m.height, false)
-	if m.selected >= m.offset+viewport {
-		m.offset = m.selected - viewport + 1
+	if !m.inOverviewMode() {
+		m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), calculateViewport(m.height, false))
 	}
 }
 
@@ -411,17 +433,11 @@ func (m *model) clampEntrySelection() {
 	if m.selected < 0 {
 		m.selected = 0
 	}
-	viewport := calculateViewport(m.height, false)
-	maxOffset := max(len(m.entries)-viewport, 0)
-	if m.offset > maxOffset {
-		m.offset = maxOffset
+	if m.inOverviewMode() {
+		m.offset = 0
+		return
 	}
-	if m.selected < m.offset {
-		m.offset = m.selected
-	}
-	if m.selected >= m.offset+viewport {
-		m.offset = m.selected - viewport + 1
-	}
+	m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), calculateViewport(m.height, false))
 }
 
 func (m *model) clampLargeSelection() {
@@ -436,17 +452,7 @@ func (m *model) clampLargeSelection() {
 	if m.largeSelected < 0 {
 		m.largeSelected = 0
 	}
-	viewport := calculateViewport(m.height, true)
-	maxOffset := max(len(m.largeFiles)-viewport, 0)
-	if m.largeOffset > maxOffset {
-		m.largeOffset = maxOffset
-	}
-	if m.largeSelected < m.largeOffset {
-		m.largeOffset = m.largeSelected
-	}
-	if m.largeSelected >= m.largeOffset+viewport {
-		m.largeOffset = m.largeSelected - viewport + 1
-	}
+	m.largeOffset = adjustScrollOffset(m.largeOffset, m.largeSelected, len(m.largeFiles), calculateViewport(m.height, true))
 }
 
 // selectedPathSizes returns the sizes the view showed for paths, which is

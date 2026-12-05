@@ -137,7 +137,7 @@ func startLiveScanCmd(id int64, path string, publication *scanPublication, files
 }
 
 func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, []liveScanTarget, error) {
-	children, err := os.ReadDir(root)
+	children, err := readScanDir(root)
 	if err != nil {
 		return scanResult{}, nil, err
 	}
@@ -157,9 +157,10 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 	var totalFiles int64
 	state := scanComplete
 	transient := false
-	dedupedFile := false
+	hasSharedFile := false
 
-	for _, child := range children {
+	for i := range children {
+		child := &children[i]
 		fullPath := filepath.Join(root, child.Name())
 
 		if child.Type()&fs.ModeSymlink != 0 {
@@ -168,20 +169,19 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 			if err == nil && targetInfo.IsDir() {
 				isDir = true
 			}
-			info, err := child.Info()
+			size, lastAccess, err := child.actualSize(fullPath)
 			if err != nil {
 				state = scanPartial
 				transient = transient || isTransientFailure(err)
 				continue
 			}
-			size := getActualFileSize(fullPath, info)
 			totalSize += size
 			entries = append(entries, dirEntry{
 				Name:       child.Name() + " →",
 				Path:       fullPath,
 				Size:       size,
 				IsDir:      isDir,
-				LastAccess: getLastAccessTimeFromInfo(info),
+				LastAccess: lastAccess,
 			})
 			continue
 		}
@@ -196,7 +196,7 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 
 			// A mounted volume keeps its row but is not queued: scanning it
 			// as its own target would measure it from its own device (#1979).
-			if rootDevice.isMountPoint(fullPath, child) {
+			if rootDevice.isScanEntryMountPoint(fullPath, child) {
 				entries = append(entries, dirEntry{
 					Name:    child.Name(),
 					Path:    fullPath,
@@ -229,14 +229,13 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 			continue
 		}
 
-		info, err := child.Info()
+		size, attribution, lastAccess, err := child.countableSize(fullPath, &limiter.seen)
 		if err != nil {
 			state = scanPartial
 			transient = transient || isTransientFailure(err)
 			continue
 		}
-		size, deduped := countableFileSize(fullPath, info, &limiter.seen)
-		dedupedFile = dedupedFile || deduped
+		hasSharedFile = hasSharedFile || attribution != fileSizeIndependent
 		totalSize += size
 		totalFiles++
 		entries = append(entries, dirEntry{
@@ -244,7 +243,7 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 			Path:       fullPath,
 			Size:       size,
 			IsDir:      false,
-			LastAccess: getLastAccessTimeFromInfo(info),
+			LastAccess: lastAccess,
 		})
 		if !shouldSkipFileForLargeTracking(fullPath) && size >= largeFileWarmupMinSize {
 			largeFiles = append(largeFiles, fileEntry{Name: child.Name(), Path: fullPath, Size: size})
@@ -253,7 +252,7 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 
 	sortDirEntriesBySize(entries)
 	largeFiles = topLargeFiles(largeFiles)
-	return scanResult{Entries: entries, TotalSize: totalSize, TotalFiles: totalFiles, LargeFiles: largeFiles, State: state, transientFailure: transient, dedupedHardlink: dedupedFile}, targets, nil
+	return scanResult{Entries: entries, TotalSize: totalSize, TotalFiles: totalFiles, LargeFiles: largeFiles, State: state, transientFailure: transient, hasSharedFiles: hasSharedFile}, targets, nil
 }
 
 func runLiveScan(
@@ -285,8 +284,8 @@ func runLiveScan(
 	largeFilesDone := make(chan []fileEntry, 1)
 	go collectLiveLargeFiles(initial.LargeFiles, largeFileChan, &largeFileMinSize, largeFilesDone)
 
-	var dedupedHardlink atomic.Bool
-	dedupedHardlink.Store(initial.dedupedHardlink)
+	var hasSharedFiles atomic.Bool
+	hasSharedFiles.Store(initial.hasSharedFiles)
 	var incomplete atomic.Bool
 	var transient atomic.Bool
 	incomplete.Store(initial.State != scanComplete)
@@ -339,8 +338,8 @@ func runLiveScan(
 			if result.TotalFiles > 0 {
 				totalFiles.Add(result.TotalFiles)
 			}
-			if result.dedupedHardlink {
-				dedupedHardlink.Store(true)
+			if result.hasSharedFiles {
+				hasSharedFiles.Store(true)
 			}
 			atomic.AddInt64(dirsScanned, 1)
 			if result.TotalFiles > 0 {
@@ -396,7 +395,7 @@ func runLiveScan(
 		LargeFiles:       largeFiles,
 		TotalSize:        totalSize.Load(),
 		TotalFiles:       totalFiles.Load(),
-		dedupedHardlink:  dedupedHardlink.Load(),
+		hasSharedFiles:   hasSharedFiles.Load(),
 		transientFailure: transient.Load(),
 	}
 
