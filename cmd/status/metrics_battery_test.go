@@ -6,6 +6,8 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -395,5 +397,95 @@ func TestCollectThermalSkipsBatteryPackWhenTopLevelHasTemperature(t *testing.T) 
 	}
 	if math.Abs(thermal.BatteryTemp-30.55) > 0.001 {
 		t.Fatalf("expected the top-level 30.55, got %v", thermal.BatteryTemp)
+	}
+}
+
+func TestSharedSmartBatteryReaderRunsIoregOnce(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin only")
+	}
+	origRunCmd, origCommandExists := runCmd, commandExists
+	t.Cleanup(func() {
+		runCmd, commandExists = origRunCmd, origCommandExists
+	})
+	commandExists = func(name string) bool {
+		return name == "pmset" || name == "ioreg"
+	}
+	var ioregCalls atomic.Int64
+	runCmd = func(_ context.Context, name string, args ...string) (string, error) {
+		if name == "ioreg" && len(args) >= 2 && args[0] == "-rn" && args[1] == "AppleSmartBattery" {
+			ioregCalls.Add(1)
+			return "  | |   \"Temperature\" = 3055\n  | |   \"CycleCount\" = 12\n  | |   \"SystemPowerIn\" = 19967\n", nil
+		}
+		if name == "pmset" {
+			return "-InternalBattery-0 (id=1234567)\t85%; discharging; 4:30 remaining present: true\n", nil
+		}
+		return "", nil
+	}
+
+	sb := &smartBatteryReader{}
+	var wg sync.WaitGroup
+	var battErr error
+	wg.Go(func() {
+		_, battErr = collectBatteriesWith(sb)
+	})
+	wg.Go(func() {
+		_ = collectThermalWith(sb)
+	})
+	wg.Wait()
+	if battErr != nil {
+		t.Fatalf("collectBatteriesWith: %v", battErr)
+	}
+	if got := ioregCalls.Load(); got != 1 {
+		t.Fatalf("shared reader expected 1 ioreg call, got %d", got)
+	}
+
+	before := ioregCalls.Load()
+	_ = collectThermalWith(nil)
+	if got := ioregCalls.Load(); got != before+1 {
+		t.Fatalf("nil reader should call ioreg once more, before=%d after=%d", before, got)
+	}
+}
+
+func TestSystemPowerJSONReusedAcrossBatteryAndThermal(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin only")
+	}
+	origRunCmd, origCommandExists := runCmd, commandExists
+	powerCacheMu.Lock()
+	origPower, origPowerJSON := cachedPower, cachedPowerJSON
+	origPowerAt, origPowerJSONAt := lastPowerAt, lastPowerJSONAt
+	cachedPower, cachedPowerJSON = "", ""
+	lastPowerAt, lastPowerJSONAt = time.Time{}, time.Time{}
+	powerCacheMu.Unlock()
+	t.Cleanup(func() {
+		runCmd, commandExists = origRunCmd, origCommandExists
+		powerCacheMu.Lock()
+		cachedPower, cachedPowerJSON = origPower, origPowerJSON
+		lastPowerAt, lastPowerJSONAt = origPowerAt, origPowerJSONAt
+		powerCacheMu.Unlock()
+	})
+
+	commandExists = func(name string) bool { return name == "ioreg" }
+	var profilerCalls atomic.Int64
+	runCmd = func(_ context.Context, name string, args ...string) (string, error) {
+		if name == "system_profiler" {
+			profilerCalls.Add(1)
+			return `{"SPPowerDataType":[{"sppower_battery_health_info":{"sppower_battery_cycle_count":5,"sppower_battery_health":"Good","sppower_battery_health_maximum_capacity":"99%"}}]}`, nil
+		}
+		if name == "ioreg" {
+			return "  | |   \"Temperature\" = 3055\n", nil
+		}
+		return "", nil
+	}
+
+	sb := &smartBatteryReader{}
+	_, _, capPct := getCachedPowerData(sb)
+	if capPct != 99 {
+		t.Fatalf("capacity = %d, want 99", capPct)
+	}
+	_ = collectThermalWith(sb)
+	if got := profilerCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 system_profiler call across battery and thermal, got %d", got)
 	}
 }

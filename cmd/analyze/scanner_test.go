@@ -270,9 +270,9 @@ func BenchmarkGetDirectorySizeFromDuWithExcludeHomeLibrary(b *testing.B) {
 	b.ResetTimer()
 
 	for b.Loop() {
-		size, err := getDirectorySizeFromDuWithExclude(context.Background(), base, excludePath)
+		size, err := getDirectorySizeFromDuWithExcludeAndIgnores(context.Background(), base, excludePath, nil, duTimeout)
 		if err != nil {
-			b.Fatalf("getDirectorySizeFromDuWithExclude: %v", err)
+			b.Fatalf("getDirectorySizeFromDuWithExcludeAndIgnores: %v", err)
 		}
 		if size <= 0 {
 			b.Fatalf("expected non-zero size, got %d", size)
@@ -356,23 +356,47 @@ func TestScanUnreadableDescendantPreservesCoverageAndGoodCache(t *testing.T) {
 	}
 }
 
-func TestFoldedDirectoryRetainsPartialDuOutput(t *testing.T) {
+func TestFoldedDirectoryRetainsPartialOutputAndUsesNativeWalker(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	root := filepath.Join(home, "root")
 	folded := filepath.Join(root, "node_modules")
-	writeFileWithSize(t, filepath.Join(folded, "file"), 1)
+	readable := filepath.Join(folded, "pkg", "file.bin")
+	locked := filepath.Join(folded, "locked")
+	writeFileWithSize(t, readable, 16*1024)
+	writeFileWithSize(t, filepath.Join(locked, "hidden.bin"), 8*1024)
+
+	// Confirm the overview du still preserves partial output.
 	stubDir := t.TempDir()
-	// The real external-command boundary returns a subtotal and fails.
-	if err := os.WriteFile(filepath.Join(stubDir, "du"), []byte("#!/bin/sh\nprintf '8\tpartial\n'\nexit 1\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(stubDir, "du"), []byte("#!/bin/sh\nprintf '8\\tpartial\\n'\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", stubDir)
 	useDuStub(t, filepath.Join(stubDir, "du"))
-	size, err := getDirectorySizeFromDu(context.Background(), folded)
+	size, err := getDirectorySizeFromDuWithExcludeAndIgnores(context.Background(), folded, "", nil, overviewDuTimeout)
 	if size != 8192 || err == nil {
 		t.Fatalf("du lost partial bytes or failure: %d, %v", size, err)
 	}
+
+	// Folded directories must bypass du completely and still retain partial bytes
+	// when a nested directory is unreadable.
+	if err := os.WriteFile(filepath.Join(stubDir, "du"), []byte("#!/bin/sh\necho 'unexpected du call' >&2\nexit 99\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	if _, err := os.ReadDir(locked); err == nil {
+		t.Skip("root can read chmod 000 directories")
+	}
+
+	info, err := os.Lstat(readable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBytes := getActualFileSize(readable, info)
+
 	var files, dirs, bytes int64
 	current := &atomic.Value{}
 	current.Store("")
@@ -380,8 +404,111 @@ func TestFoldedDirectoryRetainsPartialDuOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.State != scanPartial || result.TotalSize != 8192 || len(result.Entries) != 1 || result.Entries[0].State != scanPartial {
-		t.Fatalf("partial du result was lost or replaced by fallback walk: %+v", result)
+	if result.State != scanPartial || result.TotalSize != wantBytes || len(result.Entries) != 1 || result.Entries[0].State != scanPartial {
+		t.Fatalf("folded native walk lost partial bytes or state: got %+v, want size %d partial", result, wantBytes)
+	}
+}
+
+func TestFoldedDirectoryDeduplicatesHardlinksAndAPFSClones(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := filepath.Join(home, "root")
+	folded := filepath.Join(root, "node_modules")
+	plain := filepath.Join(root, "plain")
+
+	// Point du at a failing stub to prove folded directories stay in-process.
+	stubDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stubDir, "du"), []byte("#!/bin/sh\nexit 99\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	useDuStub(t, filepath.Join(stubDir, "du"))
+
+	src := filepath.Join(plain, "shared.bin")
+	writeFileWithSize(t, src, 64*1024)
+	if err := os.MkdirAll(folded, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkInFolded := filepath.Join(folded, "shared-hardlink.bin")
+	if err := os.Link(src, linkInFolded); err != nil {
+		t.Fatal(err)
+	}
+	foldedOnly := filepath.Join(folded, "internal.bin")
+	writeFileWithSize(t, foldedOnly, 32*1024)
+	if err := os.Link(foldedOnly, filepath.Join(folded, "internal-copy.bin")); err != nil {
+		t.Fatal(err)
+	}
+
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foldedInfo, err := os.Lstat(foldedOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTotal := getActualFileSize(src, srcInfo) + getActualFileSize(foldedOnly, foldedInfo)
+
+	// Also verify APFS clone dedup inside folded directories when cp -c is supported.
+	cloneSrc := filepath.Join(folded, "clone-a.bin")
+	cloneDst := filepath.Join(folded, "clone-b.bin")
+	writeFileWithSize(t, cloneSrc, 64*1024)
+	if out, cloneErr := exec.Command("/bin/cp", "-c", cloneSrc, cloneDst).CombinedOutput(); cloneErr == nil {
+		cloneInfo, err := os.Lstat(cloneSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantTotal += getActualFileSize(cloneSrc, cloneInfo)
+	} else {
+		_ = out
+		_ = os.Remove(cloneSrc)
+	}
+
+	var files, dirs, bytes int64
+	current := &atomic.Value{}
+	current.Store("")
+	result, err := scanPathConcurrentWithOptions(context.Background(), root, &files, &dirs, &bytes, current, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State != scanComplete {
+		t.Fatalf("expected complete scan, got %+v", result)
+	}
+	if result.TotalSize != wantTotal {
+		t.Fatalf("folded native walk double-counted hardlinks or clones: got %d, want %d", result.TotalSize, wantTotal)
+	}
+	if !result.hasSharedFiles {
+		t.Fatal("expected hasSharedFiles to be true for hardlinked/cloned folded directory")
+	}
+}
+
+func BenchmarkFoldedDirNativeWalker(b *testing.B) {
+	root := b.TempDir()
+	for i := range 12 {
+		dir := filepath.Join(root, fmt.Sprintf("p%d", i), "node_modules")
+		for j := range 10 {
+			sub := filepath.Join(dir, fmt.Sprintf("pkg%d", j))
+			if err := os.MkdirAll(sub, 0o755); err != nil {
+				b.Fatal(err)
+			}
+			for k := range 40 {
+				if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f%d.js", k)), []byte("export default 1;\n"), 0o644); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}
+
+	for b.Loop() {
+		var files, dirs, bytes int64
+		current := &atomic.Value{}
+		current.Store("")
+		limiter := newScanLimiter(12)
+		for i := range 12 {
+			dir := filepath.Join(root, fmt.Sprintf("p%d", i), "node_modules")
+			if _, err := measureFoldedDirWithLimiter(context.Background(), dir, limiter, &files, &dirs, &bytes, current); err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 }
 
@@ -413,7 +540,7 @@ func TestDuFailureKeepsDiagnosticAndPartialBytes(t *testing.T) {
 			}
 			t.Setenv("PATH", stubDir)
 			useDuStub(t, filepath.Join(stubDir, "du"))
-			size, err := getDirectorySizeFromDu(context.Background(), root)
+			size, err := getDirectorySizeFromDuWithExcludeAndIgnores(context.Background(), root, "", nil, overviewDuTimeout)
 			if size != tc.wantSize || err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
 				t.Fatalf("du lost subtotal or diagnostic: size=%d err=%v", size, err)
 			}
@@ -441,7 +568,7 @@ func TestDuFailureKeepsDiagnosticAndPartialBytes(t *testing.T) {
 			}
 			for _, width := range []int{60, 80, 120} {
 				m.width = width
-				view := m.View()
+				view := m.View().Content
 				foundReason := false
 				for line := range strings.SplitSeq(view, "\n") {
 					if strings.Contains(line, wantReason) {

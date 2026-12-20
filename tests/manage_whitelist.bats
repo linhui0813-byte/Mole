@@ -181,6 +181,27 @@ SH
     [ "$status" -ne 0 ]
 }
 
+@test "optimize whitelist protects a path written with ~" {
+    local optimize_path="$HOME/.config/mole/whitelist_optimize"
+    mkdir -p "$(dirname "$optimize_path")"
+    # shellcheck disable=SC2088 # The literal ~ is the case under test.
+    printf '%s\n' '~/Library/Preferences/com.example.keep.plist' > "$optimize_path"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+load_whitelist optimize
+is_path_whitelisted "$HOME/Library/Preferences/com.example.keep.plist" || exit 11
+if is_path_whitelisted "$HOME/Library/Preferences/com.example.other.plist"; then exit 12; fi
+printf 'saved:%s\n' "${CURRENT_WHITELIST_PATTERNS[@]}"
+EOF
+
+    rm -f "$optimize_path"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *'saved:~/Library/Preferences/com.example.keep.plist'* ]]
+}
+
 @test "optimize whitelist ignores and does not resave removed task ids" {
     local optimize_path="$HOME/.config/mole/whitelist_optimize"
     mkdir -p "$(dirname "$optimize_path")"
@@ -734,6 +755,7 @@ EOF
         rm -f \"\$HOME/.config/mole/whitelist\"
         load_whitelist
         is_path_whitelisted \"\$HOME/Library/Caches/tealdeer\" &&
+            is_path_whitelisted \"\$HOME/Library/Caches/tlrc\" &&
             is_path_whitelisted \"\$HOME/Library/Caches/kitty\" &&
             is_path_whitelisted \"\$HOME/Library/Caches/kitty/graphics-cache\"
     "; then
@@ -742,6 +764,57 @@ EOF
         status=$?
     fi
     [ "$status" -eq 0 ]
+}
+
+@test "tlrc tldr pages cache appears in whitelist inventory and skips user cache sweep (#2280)" {
+    local test_home="$HOME/tlrc-default-protection"
+    rm -rf "$test_home"
+    mkdir -p "$test_home/Library/Caches/tlrc/pages.en" "$test_home/Library/Caches/disposable-cache"
+    touch "$test_home/Library/Caches/tlrc/pages.en/git.md" "$test_home/Library/Caches/disposable-cache/item.tmp"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_DRY_RUN=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+load_whitelist
+all_items=$(get_all_cache_items)
+# shellcheck disable=SC2016  # Literal $HOME spelling, as the inventory prints it.
+grep -Fqx 'tlrc tldr pages cache|$HOME/Library/Caches/tlrc|package_manager' <<< "$all_items"
+is_path_whitelisted "$HOME/Library/Caches/tlrc"
+is_path_whitelisted "$HOME/Library/Caches/tlrc/pages.en"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+safe_clean() {
+    local label="${!#}" arg
+    for ((i = 1; i < $#; i++)); do
+        arg="${!i}"
+        if ! is_path_whitelisted "$arg"; then
+            printf 'CLEAN|%s|%s\n' "$label" "$arg"
+        fi
+    done
+}
+safe_clean_guarded() {
+    local guard="$1"
+    shift
+    local label="${!#}"
+    local -a targets=("${@:1:$#-1}") kept=()
+    local target
+    for target in "${targets[@]}"; do
+        if "$guard" "$target"; then
+            kept+=("$target")
+        fi
+    done
+    [[ ${#kept[@]} -eq 0 ]] && return 0
+    safe_clean "${kept[@]}" "$label"
+}
+clean_user_essentials
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN|User app cache|$test_home/Library/Caches/disposable-cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Library/Caches/tlrc"* ]]
 }
 
 # Regression for #724: when a caller concats a glob expansion that ends
@@ -1490,6 +1563,30 @@ SH
     [[ "$output" == *"invalid path or broken link"* ]] || { echo "$output"; return 1; }
 }
 
+@test "mo clean reads legacy Playwright and DeviceSupport rows the way the editor shows them (#2199)" {
+    mkdir -p "$HOME/.config/mole"
+    # shellcheck disable=SC2088
+    printf '%s\n' '# mole_whitelist_format=2' '~/Library/Caches/ms-playwright*' \
+        '~/Library/Developer/Xcode/iOS DeviceSupport/*/Symbols/System/Library/Caches/*' > "$WHITELIST_PATH"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+load_mole_whitelist "$HOME"
+check() { if is_path_whitelisted "$1"; then echo "kept:$2"; else echo "cleanable:$2"; fi; }
+check "$HOME/Library/Caches/ms-playwright-mcp/mcp-abc/Default/Cache" mcp
+check "$HOME/Library/Caches/ms-playwright/chromium-1200" browsers
+check "$HOME/Library/Developer/Xcode/watchOS DeviceSupport/11.0/Symbols/System/Library/Caches/dyld" watchos
+check "$HOME/Library/Developer/Xcode/iOS DeviceSupport/18.0/Symbols/System/Library/Caches/dyld" ios
+SH
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"cleanable:mcp"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"kept:browsers"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"kept:watchos"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"kept:ios"* ]] || { echo "$output"; return 1; }
+}
+
 @test "load_whitelist migrates legacy ms-playwright wildcard entry to directory path" {
     mkdir -p "$HOME/.config/mole"
     # shellcheck disable=SC2088
@@ -1505,4 +1602,337 @@ SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == *"$HOME/Library/Caches/ms-playwright"* ]] || { echo "$output"; return 1; }
     [[ "$output" != *"ms-playwright*"* ]] || { echo "$output"; return 1; }
+}
+
+@test "save_whitelist_patterns succeeds when noclobber is inherited" {
+    mkdir -p "$HOME/.config/mole"
+    printf '%s\n' "$HOME/Library/Caches/existing-rule" > "$WHITELIST_PATH"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SHELLOPTS=noclobber /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+save_whitelist_patterns clean "$HOME/Library/Caches/keep-me"
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -Fxq "$HOME/Library/Caches/keep-me" "$WHITELIST_PATH" || { cat "$WHITELIST_PATH"; return 1; }
+}
+
+@test "save_whitelist_patterns leaves existing list untouched when staging write fails" {
+    mkdir -p "$HOME/.config/mole"
+    printf '%s\n' "$HOME/Library/Caches/existing-rule" > "$WHITELIST_PATH"
+    chmod 444 "$WHITELIST_PATH"
+    cp "$WHITELIST_PATH" "$WHITELIST_PATH.before"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+save_whitelist_patterns clean "$HOME/Library/Caches/new-rule"
+SH
+    [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+    cmp -s "$WHITELIST_PATH" "$WHITELIST_PATH.before" || { chmod 644 "$WHITELIST_PATH"; cat "$WHITELIST_PATH"; return 1; }
+    chmod 644 "$WHITELIST_PATH"
+}
+
+@test "is_path_whitelisted protects parent dirs of globbed Xcode DeviceSupport pattern" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+WHITELIST_PATTERNS=(
+    "$HOME/Library/Developer/Xcode/* DeviceSupport/*/Symbols/System/Library/Caches/*"
+    "$HOME/Library/Caches/Google/AndroidStudio*/*"
+    "$HOME/.gem/ruby/*/cache/*.gem"
+)
+
+# Parent directories along globbed segments must be protected
+is_path_whitelisted "$HOME/Library/Developer/Xcode" || exit 11
+is_path_whitelisted "$HOME/Library/Developer/Xcode/iOS DeviceSupport" || exit 12
+is_path_whitelisted "$HOME/Library/Developer/Xcode/iOS DeviceSupport/17.4" || exit 13
+is_path_whitelisted "$HOME/Library/Developer/Xcode/iOS DeviceSupport/17.4 (21E213)" || exit 14
+is_path_whitelisted "$HOME/Library/Developer/Xcode/watchOS DeviceSupport/11.0" || exit 15
+is_path_whitelisted "$HOME/Library/Developer/Xcode/iOS DeviceSupport/17.4/Symbols/System/Library/Caches" || exit 16
+is_path_whitelisted "$HOME/Library/Developer/Xcode/iOS DeviceSupport/17.4/Symbols/System/Library/Caches/dyld_shared_cache" || exit 17
+is_path_whitelisted "$HOME/Library/Caches/Google/AndroidStudio2024.1" || exit 18
+is_path_whitelisted "$HOME/.gem/ruby/3.2.0/cache" || exit 19
+
+# Unrelated siblings and non-matching children must stay cleanable
+! is_path_whitelisted "$HOME/Library/Developer/Xcode/Archives" || exit 21
+! is_path_whitelisted "$HOME/Library/Developer/Xcode/DerivedData/MyApp" || exit 22
+! is_path_whitelisted "$HOME/Library/Developer/Xcode/iOS DeviceSupport/17.4/Info.plist" || exit 23
+! is_path_whitelisted "$HOME/Library/Caches/Google/Chrome" || exit 24
+! is_path_whitelisted "$HOME/.gem/ruby/3.2.0/gems" || exit 25
+! is_path_whitelisted "$HOME/.gem/ruby/3.2.0/cache/readme.txt" || exit 26
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "is_path_whitelisted protects both parents and children for mid-path glob patterns" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+WHITELIST_PATTERNS=("/Users/*/Library/Caches/com.example.app")
+
+# Exact, child, and parent paths must all be protected
+is_path_whitelisted "/Users/alice/Library/Caches/com.example.app" || exit 11
+is_path_whitelisted "/Users/alice/Library/Caches/com.example.app/subcache" || exit 12
+is_path_whitelisted "/Users/alice/Library/Caches/com.example.app/sub/deep" || exit 13
+is_path_whitelisted "/Users/alice/Library/Caches" || exit 14
+is_path_whitelisted "/Users/alice/Library" || exit 15
+is_path_whitelisted "/Users/alice" || exit 16
+is_path_whitelisted "/Users" || exit 17
+is_path_whitelisted "/" || exit 18
+
+# Sibling prefix, extra directory depth, and unrelated directories must stay cleanable
+! is_path_whitelisted "/Users/alice/Library/Caches/com.example.app-other" || exit 21
+! is_path_whitelisted "/Users/alice/Library/Caches/com.example.app-other/subcache" || exit 22
+! is_path_whitelisted "/Users/alice/Library/Preferences" || exit 23
+! is_path_whitelisted "/Users/alice/extra/Library/Caches/com.example.app" || exit 24
+! is_path_whitelisted "/Users/alice/extra/Library/Caches/com.example.app/subcache" || exit 25
+
+# Double-star matches 0+ segments and enforces trailing suffix (never hides unrelated files)
+WHITELIST_PATTERNS=("/Users/alice/work/**/keep" "/**/keep-only")
+is_path_whitelisted "/Users/alice/work" || exit 31
+is_path_whitelisted "/Users/alice/work/keep" || exit 32
+is_path_whitelisted "/Users/alice/work/a/b/keep/file" || exit 33
+! is_path_whitelisted "/Users/alice/work/scratch.log" || exit 34
+! is_path_whitelisted "/Users/bob/work/a/b/keep" || exit 35
+is_path_whitelisted "/tmp/deep/keep-only/item" || exit 36
+! is_path_whitelisted "/tmp/scratch.log" || exit 37
+
+# Trailing double-star protects descendants under its prefix only
+WHITELIST_PATTERNS=("/Users/alice/work/**")
+is_path_whitelisted "/Users/alice/work/a/b" || exit 38
+! is_path_whitelisted "/Users/bob/work/a/b" || exit 39
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "is_path_whitelisted guards non-path globs, sibling prefixes, and caller variables" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+
+# Non-path globs (including bare "*") must not match absolute paths or root
+WHITELIST_PATTERNS=("*" "com.example.*" "FINDER_METADATA")
+! is_path_whitelisted "/Users/alice" || exit 11
+! is_path_whitelisted "/" || exit 12
+is_path_whitelisted "com.example.app" || exit 13
+WHITELIST_PATTERNS=("*")
+! is_path_whitelisted "/Users/alice" || exit 14
+! is_path_whitelisted "/" || exit 15
+
+# ms-playwright (both literal and globbed) must never match ms-playwright-mcp
+WHITELIST_PATTERNS=(
+    "$HOME/Library/Caches/ms-playwright"
+    "/Users/*/Library/Caches/ms-playwright"
+)
+is_path_whitelisted "$HOME/Library/Caches/ms-playwright/chromium-1200" || exit 21
+is_path_whitelisted "/Users/alice/Library/Caches/ms-playwright/chromium-1200" || exit 22
+! is_path_whitelisted "$HOME/Library/Caches/ms-playwright-mcp" || exit 23
+! is_path_whitelisted "$HOME/Library/Caches/ms-playwright-mcp/mcp-abc/Default/Cache" || exit 24
+! is_path_whitelisted "/Users/alice/Library/Caches/ms-playwright-mcp" || exit 25
+! is_path_whitelisted "/Users/alice/Library/Caches/ms-playwright-mcp/mcp-abc/Default/Cache" || exit 26
+
+# Caller's pattern variable must not be overwritten by is_path_whitelisted
+pattern="caller-sentinel"
+is_path_whitelisted "/Users/alice/Library/Caches/ms-playwright/chromium-1200" || exit 31
+[[ "$pattern" == "caller-sentinel" ]] || exit 32
+
+# Extglob tokens (including after an unclosed "["), literal backslashes, and
+# escaped wildcards all keep exact/child semantics without overmatching
+WHITELIST_PATTERNS=(
+    "/Users/alice/Library/Caches/app@(beta)"
+    "/Users/*/Library/Caches/glob@(beta)"
+    "/Users/alice/Library/Caches/unclosed[dir@(beta)"
+    '/Users/alice/Library/Caches/unclosed[x@(beta)\]'
+    "/Users/alice/Library/Caches/app,[test]"
+    '/Users/alice/Library/Caches/keep\*'
+    '/Users/alice/Library/Caches/folder\/keep*.dat'
+    '/Users/alice/Library/Caches/bdir\\/keep*.dat'
+    '/Users/alice/Library/Caches/foo\'
+    '/Users/alice/Library/Caches/escaped\/item.dat'
+)
+is_path_whitelisted "/Users/alice/Library/Caches/app@(beta)" || exit 41
+is_path_whitelisted "/Users/alice/Library/Caches/app@(beta)/sub" || exit 42
+! is_path_whitelisted "/Users/alice/Library/Caches/appbeta" || exit 43
+! is_path_whitelisted "/Users/alice/Library/Caches/appbeta/sub" || exit 44
+is_path_whitelisted "/Users/alice/Library/Caches/glob@(beta)" || exit 45
+is_path_whitelisted "/Users/alice/Library/Caches/glob@(beta)/sub" || exit 46
+! is_path_whitelisted "/Users/alice/Library/Caches/globbeta" || exit 47
+! is_path_whitelisted "/Users/alice/Library/Caches/globbeta/sub" || exit 48
+is_path_whitelisted "/Users/alice/Library/Caches/unclosed[dir@(beta)" || exit 49
+is_path_whitelisted "/Users/alice/Library/Caches/unclosed[dir@(beta)/sub" || exit 50
+! is_path_whitelisted "/Users/alice/Library/Caches/unclosed[dirbeta" || exit 51
+! is_path_whitelisted "/Users/alice/Library/Caches/unclosed[dirbeta/sub" || exit 52
+is_path_whitelisted "/Users/alice/Library/Caches/unclosed[x@(beta)]" || exit 53
+is_path_whitelisted "/Users/alice/Library/Caches/unclosed[x@(beta)]/sub" || exit 54
+! is_path_whitelisted "/Users/alice/Library/Caches/unclosed[xbeta]" || exit 55
+is_path_whitelisted "/Users/alice/Library/Caches/app,[test]/sub" || exit 56
+is_path_whitelisted "/Users/alice/Library/Caches/keep*" || exit 57
+is_path_whitelisted "/Users/alice/Library/Caches/keep*/child" || exit 58
+! is_path_whitelisted "/Users/alice/Library/Caches/keepfoo" || exit 59
+! is_path_whitelisted "/Users/alice/Library/Caches/keepfoo/child" || exit 60
+is_path_whitelisted "/Users/alice/Library/Caches/folder/keep1.dat" || exit 61
+is_path_whitelisted "/Users/alice/Library/Caches/folder" || exit 62
+! is_path_whitelisted "/Users/alice/Library/Caches/folder/other.dat" || exit 63
+is_path_whitelisted '/Users/alice/Library/Caches/bdir\/keep1.dat' || exit 64
+! is_path_whitelisted '/Users/alice/Library/Caches/bdir/keep1.dat' || exit 65
+is_path_whitelisted '/Users/alice/Library/Caches/foo\' || exit 66
+is_path_whitelisted '/Users/alice/Library/Caches/foo\/child' || exit 67
+is_path_whitelisted '/Users/alice/Library/Caches/escaped\/item.dat' || exit 68
+! is_path_whitelisted '/Users/alice/Library/Caches/escaped/item.dat' || exit 69
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "is_path_whitelisted matches an entry spelled in a different letter case" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+
+# APFS is case-insensitive: ~/Dev and ~/dev are one folder, and a scan can reach
+# it under either spelling. Literal, trailing-*, mid-path glob and ** entries
+# all keep it whichever way the entry or the path is spelled.
+WHITELIST_PATTERNS=(
+    "/Users/alice/Dev/app/build"
+    "/Users/alice/code/Tool*"
+    "/Users/*/Projects/*/Pods"
+    "/Users/alice/Work/**/DerivedData"
+)
+is_path_whitelisted "/Users/alice/dev/app/build" || exit 11
+is_path_whitelisted "/Users/alice/DEV/app/build/x/big.bin" || exit 12
+is_path_whitelisted "/Users/alice/dev" || exit 13
+is_path_whitelisted "/Users/alice/Code/toolkit" || exit 14
+is_path_whitelisted "/Users/alice/projects/ios/pods" || exit 15
+is_path_whitelisted "/Users/alice/work/a/b/deriveddata" || exit 16
+
+# Folding never widens a match past what the entry names.
+! is_path_whitelisted "/Users/alice/dev/app/build-other" || exit 21
+! is_path_whitelisted "/Users/alice/dev/app/.dart_tool" || exit 22
+! is_path_whitelisted "/Users/alice/code/other" || exit 23
+! is_path_whitelisted "/Users/alice/projects/ios/vendor" || exit 24
+
+# The caller's entries keep their own spelling.
+[[ "${WHITELIST_PATTERNS[0]}" == "/Users/alice/Dev/app/build" ]] || exit 31
+
+# A bracket expression keeps exact matching: folding [!A-Z] or [[:upper:]]
+# would change which names it matches, not just their case. Bracket byte
+# ranges ([!A-Z], [A-z]) require C collation rather than UTF-8 dictionary order.
+WHITELIST_PATTERNS=("/Users/x/[!A-Z]*" "/Users/y/[[:upper:]]*" "/Users/z/[A-z]*")
+(export LC_ALL=C; is_path_whitelisted "/Users/x/foo") || exit 51
+is_path_whitelisted "/Users/y/Foo" || exit 52
+(export LC_ALL=C; is_path_whitelisted "/Users/z/_foo") || exit 53
+(export LC_ALL=C; ! is_path_whitelisted "/Users/x/Foo") || exit 54
+! is_path_whitelisted "/Users/y/foo" || exit 55
+
+# Lists whose entries join to the same cache key are still told apart.
+WHITELIST_PATTERNS=($'/a\x1f/b' "/c")
+is_path_whitelisted "/c" || exit 61
+WHITELIST_PATTERNS=("/a" $'/b\x1f/c')
+! is_path_whitelisted "/c" || exit 62
+is_path_whitelisted "/a" || exit 63
+
+# A changed list is folded again rather than read from the previous one.
+WHITELIST_PATTERNS=("/Users/alice/Other")
+! is_path_whitelisted "/Users/alice/dev/app/build" || exit 41
+is_path_whitelisted "/Users/alice/other/x" || exit 42
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "is_path_whitelisted ignores letter case in the folders of a bracket entry that have no bracket" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+
+# APFS ignores letter case, so in an entry with a bracket expression each
+# folder without one is folded as a plain entry is, wherever it sits.
+WHITELIST_PATTERNS=(
+    "/Users/alice/Code/[a]pp/build"
+    "/Users/alice/Work/**/[D]erivedData"
+    "/Users/bob/C*/app/[b]uild"
+    "/Users/carol/Cod?/app/[b]uild"
+)
+is_path_whitelisted "/Users/alice/code/app/build" || exit 11
+is_path_whitelisted "/Users/alice/CODE/app/build/outputs/app.apk" || exit 12
+is_path_whitelisted "/Users/alice/code" || exit 13
+is_path_whitelisted "/Users/alice/work/a/b/DerivedData" || exit 14
+is_path_whitelisted "/Users/alice/Code/app/build" || exit 15
+is_path_whitelisted "/Users/alice/code/app/Build" || exit 16
+is_path_whitelisted "/Users/bob/code/app/build" || exit 17
+is_path_whitelisted "/Users/carol/code/APP/build" || exit 18
+
+# A folder with a bracket expression still matches exactly.
+! is_path_whitelisted "/Users/alice/code/App/build" || exit 21
+! is_path_whitelisted "/Users/alice/work/a/deriveddata" || exit 23
+! is_path_whitelisted "/Users/alice/code/app/build-other" || exit 24
+! is_path_whitelisted "/Users/alice/codex/app/build" || exit 25
+! is_path_whitelisted "/Users/bob/code/app/Build" || exit 26
+WHITELIST_PATTERNS=("/Users/dave/Cod[e]/app/build")
+is_path_whitelisted "/USERS/DAVE/Code/APP/build" || exit 27
+! is_path_whitelisted "/Users/dave/code/app/build" || exit 28
+
+# The folded prefix stops at the folder boundary before the bracket, so a
+# bracket class in the first varying folder keeps its own meaning.
+WHITELIST_PATTERNS=("/Users/x/[!A-Z]*")
+(export LC_ALL=C; is_path_whitelisted "/USERS/X/foo") || exit 31
+(export LC_ALL=C; ! is_path_whitelisted "/users/x/Foo") || exit 32
+
+# The caller's entries keep their own spelling.
+WHITELIST_PATTERNS=("/Users/alice/Code/[a]pp/build")
+is_path_whitelisted "/Users/alice/code/app/build" || exit 41
+[[ "${WHITELIST_PATTERNS[0]}" == "/Users/alice/Code/[a]pp/build" ]] || exit 42
+SH
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "built-in Xcode device support whitelist row keeps stale DeviceSupport version dirs" {
+    local test_home="$HOME/xcode-ds-whitelist-e2e"
+    local ds_dir="$test_home/Library/Developer/Xcode/iOS DeviceSupport"
+    rm -rf "$test_home"
+    mkdir -p "$ds_dir/16.0/Symbols/System/Library/Caches" \
+        "$ds_dir/17.0/Symbols/System/Library/Caches" \
+        "$ds_dir/18.0/Symbols/System/Library/Caches"
+    : > "$ds_dir/16.0/Symbols/System/Library/Caches/dyld"
+    touch -t 202401010000 "$ds_dir/16.0"
+    touch -t 202402010000 "$ds_dir/17.0"
+    touch -t 202403010000 "$ds_dir/18.0"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+_xcode_xctest_devices_process_running() { return 1; }
+holds_compiled_model_cache() { return 1; }
+get_path_size_kb() { echo 1024; }
+note_activity() { :; }
+safe_clean() { :; }
+DRY_RUN=true
+MOLE_XCODE_DEVICE_SUPPORT_KEEP=2
+
+# Control: without whitelist, stale 16.0 version is offered for removal
+WHITELIST_PATTERNS=()
+control_out=$(clean_xcode_device_support "$HOME/Library/Developer/Xcode/iOS DeviceSupport" "iOS DeviceSupport")
+[[ "$control_out" == *"would remove 1 old versions"* ]] || { echo "CONTROL:$control_out"; exit 1; }
+
+# Save the real inventory row and reload through load_mole_whitelist
+mole_go_cache_root() { return 1; }
+mole_github_cli_cache_root() { return 1; }
+mole_darwin_user_cache_root() { return 1; }
+inventory=$(get_all_cache_items)
+row_pattern=$(awk -F'|' '$1 == "Xcode device support symbols" { print $2 }' <<< "$inventory")
+[[ -n "$row_pattern" ]] || exit 2
+row_pattern="${row_pattern/\$HOME/$HOME}"
+save_whitelist_patterns clean "$(mole_tilde_path "$row_pattern")"
+load_mole_whitelist "$HOME"
+
+protected_out=$(clean_xcode_device_support "$HOME/Library/Developer/Xcode/iOS DeviceSupport" "iOS DeviceSupport")
+[[ "$protected_out" != *"would remove"* ]] || { echo "PROTECTED:$protected_out"; exit 3; }
+echo "E2E_PROTECTED_OK"
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"E2E_PROTECTED_OK"* ]] || { echo "$output"; return 1; }
 }

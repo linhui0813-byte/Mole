@@ -518,6 +518,47 @@ PY
     [ "$status" -eq 0 ]
 }
 
+@test "mole_path_identity assigns the same identity it prints for aliases and missing paths" {
+    run /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+dir=$(mktemp -d "$HOME/identity.XXXXXX")
+file="$dir/file"
+touch "$file"
+ln "$file" "$dir/hard"
+ln -s "$file" "$dir/link"
+ln -s "$dir/missing" "$dir/dangling"
+id=$(mole_path_identity "$file")
+[[ "$id" == inode:* ]] || exit 1
+for path in "$file" "$dir/hard" "$dir/link"; do
+    actual=""
+    mole_path_identity "$path" actual
+    [[ "$actual" == "$id" ]] || exit 1
+done
+for path in "$dir/dangling" "$dir/" "$dir/"$'missing\nname' "$dir/absent"; do
+    actual=""
+    mole_path_identity "$path" actual
+    [[ "$actual" == "$(mole_path_identity "$path")" ]] || exit 1
+done
+[[ "$actual" == "path:$dir/absent" ]] || exit 1
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "the cache scope can be read in the caller without changing the ownership decision" {
+    run /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+dir="$HOME/Library/Containers/com.example.app/Data"
+scope=""
+_mole_user_cache_scope "$dir/Library/Caches/image" scope
+[[ "$scope" == 'com.example.app|container' ]] || exit 1
+[[ "$(_mole_user_cache_scope "$dir/Library/Caches/image")" == "$scope" ]] || exit 1
+if _mole_user_cache_scope "$dir/tmp/image" scope; then exit 1; fi
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "mole_ascii_lowercase matches LC_ALL=C tr byte for byte" {
     run /bin/bash --noprofile --norc << 'EOF'
 source "$PROJECT_ROOT/lib/core/common.sh"
@@ -1473,6 +1514,20 @@ EOF
     [ "$output" = "QUIT" ]
 }
 
+@test "read_key passes UTF-8 high bytes as CHAR under LC_ALL=C while rejecting control bytes" {
+    run env LC_ALL=C LANG=C /bin/bash -c "export MOLE_BASE_LOADED=1; export MOLE_READ_KEY_FORCE_CHAR=1; source '$PROJECT_ROOT/lib/core/ui.sh'; printf '\\303\\251' | read_key"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'CHAR:\xc3' ]
+
+    run env LC_ALL=C LANG=C /bin/bash -c "export MOLE_BASE_LOADED=1; export MOLE_READ_KEY_FORCE_CHAR=1; source '$PROJECT_ROOT/lib/core/ui.sh'; printf '\\001' | read_key"
+    [ "$status" -eq 0 ]
+    [ "$output" = "OTHER" ]
+
+    run env LC_ALL=C LANG=C /bin/bash -c "export MOLE_BASE_LOADED=1; export MOLE_READ_KEY_FORCE_CHAR=1; source '$PROJECT_ROOT/lib/core/ui.sh'; printf '\\t' | read_key"
+    [ "$status" -eq 0 ]
+    [ "$output" = "OTHER" ]
+}
+
 @test "ensure_sudo_session returns 1 and sets MOLE_SUDO_ESTABLISHED=false in test mode" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'SCRIPT'
 source "$PROJECT_ROOT/lib/core/base.sh"
@@ -1610,6 +1665,27 @@ assert b'\r\x1b[2KError:' in raw, raw
 assert b'AFTER:14:\n' in raw, raw
 assert b'Cleaning fixture...' not in raw.split(b'Error:', 1)[1], raw
 PY
+}
+
+@test "loading Mole turns off an inherited noclobber so scratch rewrites succeed" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SHELLOPTS=noclobber /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+[[ $- == *C* ]] || { echo "fixture did not inherit noclobber"; exit 1; }
+source "$PROJECT_ROOT/lib/core/base.sh"
+tmp=$(mktemp "$HOME/noclobber.XXXXXX")
+printf 'rewritten\n' > "$tmp"
+cat "$tmp"
+rm -f "$tmp" # SAFE: mktemp file created above
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == "rewritten" ]]
+}
+
+@test "install.sh turns off an inherited noclobber before it writes anything" {
+    # install.sh runs without sourcing base.sh, so it carries its own `set +C`
+    # at top level, before the first function or command that writes a file.
+    run awk '/^set \+C$/ && !first_code { found = 1 } /^[a-z_]+\(\) *\{|^[a-z_]+=|^if |^for / { first_code = 1 } END { exit found ? 0 : 1 }' "$PROJECT_ROOT/install.sh"
+    [ "$status" -eq 0 ]
 }
 
 @test "loading Mole appends /usr/sbin and /sbin to a PATH without them" {
@@ -1838,4 +1914,29 @@ PROBE
     local total=0 count
     while IFS=: read -r _ count; do total=$((total + count)); done <<< "$output"
     [ "$total" -ge 20 ]
+}
+
+@test "update_inline_spinner_message skips identical message and stop_inline_spinner clears quickly" {
+    if ! /usr/bin/script -q /dev/null /usr/bin/true < /dev/null > /dev/null 2>&1; then
+        skip "script cannot allocate a TTY in this environment"
+    fi
+    local trace="$BATS_TEST_TMPDIR/spinner-mktemp.trace"
+    : > "$trace"
+    # shellcheck disable=SC2016  # inner bash expands these from its environment
+    PROJECT_ROOT="$PROJECT_ROOT" HOME="$HOME" TERM=xterm-256color COLUMNS=80 TRACE="$trace" \
+        /usr/bin/script -q /dev/null /bin/bash --noprofile --norc -c '
+            source "$PROJECT_ROOT/lib/core/common.sh"
+            mktemp() { echo call >> "$TRACE"; command mktemp "$@"; }
+            start_inline_spinner "Working..."
+            before=$(wc -l < "$TRACE" | tr -d " ")
+            update_inline_spinner_message "Working..."
+            after_same=$(wc -l < "$TRACE" | tr -d " ")
+            update_inline_spinner_message "Finishing..."
+            after_diff=$(wc -l < "$TRACE" | tr -d " ")
+            stop_inline_spinner
+            printf "COUNTS=%s:%s:%s\n" "$before" "$after_same" "$after_diff"
+        ' < /dev/null > "$BATS_TEST_TMPDIR/spinner.out" 2>&1
+    local out
+    out=$(cat "$BATS_TEST_TMPDIR/spinner.out")
+    [[ "$out" == *"COUNTS=1:1:2"* ]] || { echo "$out"; return 1; }
 }

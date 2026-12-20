@@ -147,7 +147,7 @@ iwr -useb https://raw.githubusercontent.com/tw93/Mole/windows/quick-install.ps1 
 curl -fsSL https://raw.githubusercontent.com/tw93/Mole/linux/install.sh | bash
 ```
 
-Moleの配布元はHomebrew、このリポジトリ、[mole.fit](https://mole.fit/)だけです。`molemac.com`、`moleapp.net`、`molefit.com` はMoleではなく、`mole.bluecatbot.com` のWindowsアプリは同じ名前の別のコミュニティプロジェクトです。
+Moleの配布元はHomebrew、このリポジトリ、[mole.fit](https://mole.fit/)だけです。`molemac.com`、`moleapp.net`、`molefit.com`、`macmole.fit` はMoleではなく、`mole.bluecatbot.com` のWindowsアプリは同じ名前の別のコミュニティプロジェクトです。
 
 ## 安全性
 
@@ -326,10 +326,9 @@ Core 1  ███████████████░░░░  78.3%       F
 Core 2  ████████████░░░░░░░  62.1%       Avail   13.3 GB
 
 ▤ Disk                                   ⚡ Power
-Used    █████████████░░░░░░  67.2%       Level   ██████████████████  100%
-Free    156.3 GB                         Status  Charged
-Read    ▮▯▯▯▯  2.1 MB/s                  Health  Normal · 423 cycles
-Write   ▮▮▮▯▯  18.3 MB/s                 Temp    58°C · 1200 RPM
+INTR    ██████░░░  620G used, 306G free  Level   ██████████████████  100%
+Total   926G · APFS · 96G purgeable      Health  █████████████████░   96%
+I/O     ▮▯▯▯▯ R 2.1 · ▮▮▮▯▯ W 18.3 MB/s  AC 96W · Healthy · 423 cycles · 31°C
 
 ⇅ Network                                ▶ Processes
 Down    ▁▁█▂▁▁▁▁▁▁▁▁▇▆▅▂  0.54 MB/s      Zombies 3 · Chrome (4242) ×3
@@ -507,6 +506,8 @@ PAPAYA 電腦教室 による [Moleチュートリアル動画](https://www.yout
 ## サポート
 
 - [Mole for Mac](https://mole.fit) の購入が、Moleの継続開発を支援する最も直接的な方法です
+- iPhone 版の Mole をお探しですか？ [Yado](https://yado.house/) なら、Mac から iPhone を整理・管理できます。
+- Mac で Coding Agent を使っていますか？Claude や Codex などをまとめて扱える Mac とスマホ向けネイティブクライアント [Clam](https://clam.day/) もぜひ。
 - Moleが役に立った場合は、GitHubのStarや [Xでのシェア](https://x.com/intent/tweet?url=https://github.com/tw93/Mole&text=Mole%20-%20Deep%20clean%20and%20optimize%20your%20Mac.)、Issue・PRでのフィードバックをお願いします
 - 我が家には「湯圓（タンユエン）」と「コーラ」という2匹の猫がいて、Moleが役に立ったら彼女たちに <a href="https://cats.tw93.fun?name=Mole" target="_blank">缶詰 🥩</a> をごちそうしてもらえるとうれしいです
 

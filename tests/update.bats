@@ -58,7 +58,10 @@ case "${1:-}" in
 		exit 0
 		;;
 	update)
-		exit 0
+		if [[ -n "${BREW_UPDATE_OUTPUT:-}" ]]; then
+			printf '%s\n' "$BREW_UPDATE_OUTPUT"
+		fi
+		exit "${BREW_UPDATE_STATUS:-0}"
 		;;
 	upgrade)
 		if [[ -n "${BREW_UPGRADE_OUTPUT:-}" ]]; then
@@ -1058,6 +1061,38 @@ EOF
 	[[ "$output" == *"[update] REBUILT Homebrew mole (updated to 9.9.9)"* ]]
 }
 
+@test "Homebrew update reads already installed from an upgrade output larger than a pipe buffer" {
+	run env HOME="$HOME/large-homebrew-noop" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/lib/core/common.sh"
+run_with_timeout() {
+	shift
+	case "$*" in
+		"brew upgrade mole")
+			printf 'Warning: mole 9.9.9 already installed\n'
+			# Over the 64KB pipe buffer: an echo piped into grep -q took SIGPIPE
+			# after the first match and pipefail read the match as absent.
+			awk 'BEGIN { for (i = 0; i < 70000; i++) print "==> filler line" }'
+			;;
+		"brew list --versions mole") printf 'mole 9.9.9\n' ;;
+	esac
+}
+update_via_homebrew "9.9.9" > "$HOME/update.out" 2>&1
+grep -F -e "Already on latest version" -e "Updated to" "$HOME/update.out"
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" == *"Already on latest version, 9.9.9"* ]] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" != *"Updated to"* ]]
+}
+
 @test "Ctrl-C stops a Homebrew update at once even with a timeout binary installed (#2121)" {
 	command -v perl > /dev/null || skip "perl is required"
 	local fakebin="$HOME/ctrlc-bin"
@@ -1190,6 +1225,60 @@ EOF
 	[[ "$output" == *"Homebrew upgrade failed"* ]] || return 1
 	[[ "$output" == *"The upgrade command was interrupted"* ]] || return 1
 	[[ "$output" != *"Updated to latest version"* ]]
+}
+
+@test "mo update does not report the latest version when brew update failed" {
+	local fake_brew_bin="$TEST_ROOT/homebrew/bin"
+	local fake_brew_mole="$TEST_ROOT/homebrew/Cellar/mole/9.9.9/bin/mole"
+	local brew_log="$TEST_ROOT/brew.log"
+
+	make_homebrew_shadow "$fake_brew_bin" "$fake_brew_mole"
+	: > "$brew_log"
+
+	# With HOMEBREW_NO_AUTO_UPDATE set, brew upgrade compares against the
+	# formula data it already has, so it says "already installed" offline.
+	run env \
+		HOME="$HOME" \
+		PATH="$fake_brew_bin:/usr/bin:/bin" \
+		BREW_LOG="$brew_log" \
+		BREW_UPDATE_OUTPUT="Error: Failed to download https://formulae.brew.sh/api/formula.jws.json" \
+		BREW_UPDATE_STATUS=1 \
+		BREW_UPGRADE_OUTPUT="Warning: mole 9.9.9 already installed" \
+		"$fake_brew_bin/mo" update
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"Already on latest version"* ]] || return 1
+	[[ "$output" == *"Could not refresh Homebrew"* ]] || return 1
+	[[ "$output" == *"Failed to download https://formulae.brew.sh/api/formula.jws.json"* ]] || return 1
+	[[ "$output" == *"then run mo update again"* ]] || return 1
+	# The stale-launcher repair still runs (it starts with brew --prefix).
+	grep -qx -- '--prefix' "$brew_log"
+}
+
+@test "mo update does not call an upgrade the latest version when brew update failed" {
+	local fake_brew_bin="$TEST_ROOT/homebrew/bin"
+	local fake_brew_mole="$TEST_ROOT/homebrew/Cellar/mole/9.9.9/bin/mole"
+	local brew_log="$TEST_ROOT/brew.log"
+
+	make_homebrew_shadow "$fake_brew_bin" "$fake_brew_mole"
+	: > "$brew_log"
+
+	# The formula data on disk is newer than the install, so the upgrade
+	# works, but a newer release may exist that brew could not fetch.
+	run env \
+		HOME="$HOME" \
+		PATH="$fake_brew_bin:/usr/bin:/bin" \
+		BREW_LOG="$brew_log" \
+		BREW_UPDATE_OUTPUT="Error: Failed to download https://formulae.brew.sh/api/formula.jws.json" \
+		BREW_UPDATE_STATUS=1 \
+		BREW_UPGRADE_OUTPUT="==> Upgrading mole" \
+		"$fake_brew_bin/mo" update
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"Updated to latest version"* ]] || return 1
+	[[ "$output" == *"Updated to 9.9.9"* ]] || return 1
+	[[ "$output" == *"may not be the latest version"* ]] || return 1
+	[[ "$output" == *"Failed to download https://formulae.brew.sh/api/formula.jws.json"* ]]
 }
 
 @test "mo update never treats mixed failure output as already installed" {

@@ -62,7 +62,12 @@ readonly MOLE_PURGE_DEFAULT_SEARCH_PATHS=(
     "$HOME/Repos"
     "$HOME/Development"
     "$HOME/Developer"
-    "$HOME/Library/CloudStorage"
+    # File Provider roots (~/Library/CloudStorage) and iCloud Drive stay out of
+    # default discovery: provider trees materialize directory inodes while
+    # keeping inner files such as .git/index dataless, so automatic walks stall
+    # hydrating cloud metadata and risk cross-device cleanup. Users who want a
+    # cloud project scanned can still list it in ~/.config/mole/purge_paths,
+    # where [cloud] guards remain active.
     # AI agent worktree containers. These sit under dot directories, which
     # discover_project_dirs cannot reach: it globs "$HOME"/*/ and
     # is_project_container rejects any basename starting with a dot. Listing
@@ -323,7 +328,7 @@ mole_cachedir_tag_proves_build_output() {
     # The writers put their name in the comment under the signature; a bounded
     # read keeps a huge tag file from holding the scan.
     LC_ALL=C /usr/bin/head -c 1024 "$dir/$MOLE_CACHEDIR_TAG_NAME" 2> /dev/null |
-        LC_ALL=C /usr/bin/grep -q -e 'created by cargo' -e 'Swift Package Manager'
+        LC_ALL=C /usr/bin/grep -e 'created by cargo' -e 'Swift Package Manager' > /dev/null
 }
 
 mole_purge_quick_hint_target_names() {
@@ -365,6 +370,32 @@ mole_purge_resolve_path_case() {
     fi
 }
 
+# The on-disk letter case of a path, and nothing else. The default roots are
+# Mole's own spelling (~/Code, ~/dev), and an on-disk ~/code answers to ~/Code
+# on case-insensitive APFS, so cleaned paths and the operations log named a
+# folder the disk does not have. The physical path is used only when it differs
+# from the given one in ASCII letter case alone: a root reached through a link
+# keeps the spelling it was reached by rather than becoming the link target
+# (on a case-sensitive volume, a link to a sibling spelled in another case does
+# resolve to it). The caller's spelling of HOME is kept, so checks against
+# "$HOME/" still hold.
+mole_resolve_path_case_only() {
+    local path="$1" physical folded_path folded_physical
+    physical=$(mole_purge_resolve_path_case "$path")
+    mole_ascii_lowercase folded_path "$path"
+    mole_ascii_lowercase folded_physical "$physical"
+    if [[ "$folded_physical" != "$folded_path" ]]; then
+        printf '%s\n' "$path"
+        return 0
+    fi
+    # ASCII folding keeps the length, so the HOME prefix lines up character for
+    # character.
+    if [[ -n "${HOME:-}" && "$path" == "$HOME/"* ]]; then
+        physical="$HOME${physical:${#HOME}}"
+    fi
+    printf '%s\n' "$physical"
+}
+
 # Whether BSD find knows the dataless file flag (macOS 10.15 and later). The
 # answer is memoized per process. Report a timeout separately so a caller can
 # keep a target when support is unknown, and propagate signals.
@@ -377,7 +408,7 @@ mole_find_knows_dataless() {
         if [[ $probe_rc -eq 0 ]]; then
             _MOLE_FIND_KNOWS_DATALESS=yes
         elif mole_rc_timeout "$probe_rc"; then
-            _MOLE_FIND_KNOWS_DATALESS=timeout
+            _MOLE_FIND_KNOWS_DATALESS="timeout"
         else
             _MOLE_FIND_KNOWS_DATALESS=no
         fi

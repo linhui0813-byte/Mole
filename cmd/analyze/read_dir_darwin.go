@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -59,25 +60,38 @@ type scanDirEntry struct {
 	name            string
 	typ             fs.FileMode
 	dirEntry        fs.DirEntry
+	allocBytes      int64
+	ino             uint64
+	size            int64
+	atime           syscall.Timespec
+	cloneID         uint64
+	err             error
+	dev             int32
+	nlink           uint16
 	bulkOK          bool
 	hasAccTime      bool
 	mountPoint      bool
-	allocBytes      int64
-	stat            syscall.Stat_t
 	cloneKnown      bool
-	cloneID         uint64
 	sharesAllBlocks bool
-	err             error
 }
 
 func (e *scanDirEntry) Name() string      { return e.name }
-func (e *scanDirEntry) Size() int64       { return e.stat.Size }
+func (e *scanDirEntry) Size() int64       { return e.size }
 func (e *scanDirEntry) Mode() fs.FileMode { return e.typ }
 func (e *scanDirEntry) Type() fs.FileMode { return e.typ }
 func (e *scanDirEntry) IsDir() bool       { return e.typ.IsDir() }
-func (e *scanDirEntry) Sys() any          { return &e.stat }
+func (e *scanDirEntry) Sys() any {
+	return &syscall.Stat_t{
+		Dev:       e.dev,
+		Ino:       e.ino,
+		Nlink:     e.nlink,
+		Size:      e.size,
+		Blocks:    e.allocBytes / 512,
+		Atimespec: e.atime,
+	}
+}
 func (e *scanDirEntry) ModTime() time.Time {
-	return time.Unix(e.stat.Mtimespec.Sec, e.stat.Mtimespec.Nsec)
+	return time.Unix(0, 0)
 }
 
 func (e *scanDirEntry) fileInfo(fullPath string) (fs.FileInfo, error) {
@@ -97,7 +111,7 @@ func (e *scanDirEntry) bulkAccessTime() time.Time {
 	if !e.hasAccTime {
 		return time.Time{}
 	}
-	return time.Unix(e.stat.Atimespec.Sec, e.stat.Atimespec.Nsec)
+	return time.Unix(e.atime.Sec, e.atime.Nsec)
 }
 
 func (e *scanDirEntry) actualSize(fullPath string) (int64, time.Time, error) {
@@ -105,7 +119,7 @@ func (e *scanDirEntry) actualSize(fullPath string) (int64, time.Time, error) {
 		return 0, time.Time{}, e.err
 	}
 	if e.bulkOK {
-		return min(e.allocBytes, e.stat.Size), e.bulkAccessTime(), nil
+		return min(e.allocBytes, e.size), e.bulkAccessTime(), nil
 	}
 	info, err := e.fileInfo(fullPath)
 	if err != nil {
@@ -127,22 +141,22 @@ func (e *scanDirEntry) countableSize(fullPath string, seen *sync.Map) (int64, fi
 		return size, attr, getLastAccessTimeFromInfo(info), nil
 	}
 
-	size := min(e.allocBytes, e.stat.Size)
+	size := min(e.allocBytes, e.size)
 	lastAccess := e.bulkAccessTime()
 	if seen == nil {
 		return size, fileSizeIndependent, lastAccess, nil
 	}
 
 	attribution := fileSizeIndependent
-	if e.stat.Nlink > 1 {
-		key := [2]uint64{uint64(uint32(e.stat.Dev)), e.stat.Ino}
+	if e.nlink > 1 {
+		key := [2]uint64{uint64(uint32(e.dev)), e.ino}
 		if _, loaded := seen.LoadOrStore(key, struct{}{}); loaded {
 			return 0, fileSizeDuplicate, lastAccess, nil
 		}
 		attribution = fileSizeShared
 	}
 	if size > 0 && e.cloneKnown && e.sharesAllBlocks {
-		if _, loaded := seen.LoadOrStore(cloneKey{uint32(e.stat.Dev), e.cloneID}, struct{}{}); loaded {
+		if _, loaded := seen.LoadOrStore(cloneKey{uint32(e.dev), e.cloneID}, struct{}{}); loaded {
 			return 0, fileSizeDuplicate, lastAccess, nil
 		}
 		attribution = fileSizeShared
@@ -198,11 +212,32 @@ func readScanDirStdlib(root string) ([]scanDirEntry, error) {
 	return entries, nil
 }
 
+// openDirFn is unix.Open; tests replace it to inject EINTR.
+var openDirFn = unix.Open
+
+// openRetryingEINTR opens path with flags, retrying EINTR as os.Open does:
+// the Go runtime's preemption signals interrupt slow opens (TCC checks,
+// iCloud folders, SMB). Unretried, EINTR dropped a whole subtree from a scan
+// and made the tmp socket check answer "no socket" for a folder holding one.
+func openRetryingEINTR(path string, flags int) (int, error) {
+	for {
+		fd, err := openDirFn(path, flags, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return fd, err
+	}
+}
+
+func openScanDir(root string) (int, error) {
+	return openRetryingEINTR(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC)
+}
+
 // readScanDir reads directory entries and their file/clone attributes in bulk
 // via getattrlistbulk(2), falling back to os.ReadDir when the filesystem does
 // not support bulk attribute reads.
 func readScanDir(root string) ([]scanDirEntry, error) {
-	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := openScanDir(root)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: root, Err: err}
 	}
@@ -250,6 +285,9 @@ func readScanDir(root string) ([]scanDirEntry, error) {
 			break
 		}
 
+		if entries == nil && count > 0 {
+			entries = make([]scanDirEntry, 0, int(count))
+		}
 		pos := 0
 		for range int(count) {
 			if pos+4 > len(buf) {
@@ -290,10 +328,11 @@ func decodeBulkScanEntry(root string, rec []byte) (scanDirEntry, bool) {
 
 	var entryErr uint32
 	if common&attrCmnError != 0 {
-		if off+4 > len(rec) {
+		field := rec[off:]
+		if len(field) < 4 {
 			return scanDirEntry{}, false
 		}
-		entryErr = binary.LittleEndian.Uint32(rec[off : off+4])
+		entryErr = binary.LittleEndian.Uint32(field)
 		off += 4
 	}
 
@@ -451,20 +490,17 @@ func decodeBulkScanEntry(root string, rec []byte) (scanDirEntry, bool) {
 	}
 
 	return scanDirEntry{
-		name:       name,
-		typ:        typ,
-		bulkOK:     bulkOK,
-		hasAccTime: hasAccTime,
-		mountPoint: mountPoint,
-		allocBytes: allocSize,
-		stat: syscall.Stat_t{
-			Dev:       dev,
-			Ino:       ino,
-			Nlink:     nlink,
-			Size:      totalSize,
-			Blocks:    allocSize / 512,
-			Atimespec: atime,
-		},
+		name:            name,
+		typ:             typ,
+		bulkOK:          bulkOK,
+		hasAccTime:      hasAccTime,
+		mountPoint:      mountPoint,
+		allocBytes:      allocSize,
+		dev:             dev,
+		ino:             ino,
+		nlink:           nlink,
+		size:            totalSize,
+		atime:           atime,
 		cloneKnown:      hasCloneID && hasExtFlags,
 		cloneID:         cloneID,
 		sharesAllBlocks: extFlags&efSharesAllBlocks != 0,

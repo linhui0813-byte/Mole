@@ -1,9 +1,9 @@
 # Upstream integration status
 
-Reviewed on 2026-12-05.
+Reviewed on 2026-12-20.
 
 - Source: **Mole CLI (macOS)**, `tw93/Mole`, commit
-  `bb9155271fb59871fee4687550415fb4119b4dd7`.
+  `ba7666bae7617f0e018ba6cdd7c785168109485b`.
 - Source entry points: the collectors in `cmd/status/`, traversal and JSON
   contracts in `cmd/analyze/`, plus `bin/clean.sh` and its shared protection and
   Trash helpers for the separate Clean and Analyze action adapters.
@@ -14,6 +14,30 @@ Reviewed on 2026-12-05.
   so the root guidance fits the upstream budget and the build can enforce exact
   parity. Fork-specific code and compatibility work stay in `desktop/`.
 - The delivery target is the local development build of the independent dashboard.
+
+## Verification of the 2026-12-20 snapshot
+
+- Updated the embedded engine from 1.75.0 to 1.77.0 (286 upstream commits).
+  The CLI optimizes name lookup for ranked processes. The dashboard uses the
+  upstream full `ps` sample so every row remains searchable. The deadline test
+  now blocks the native folded-directory walker instead of a `du` subprocess.
+- A rule protecting a descendant can now protect its parent immediately. A
+  disposable project test adds the rule and its match during final sizing.
+  Analyze reloads the whitelist before Trash, retaining the earlier protections
+  and refusing the move if the new list cannot be read.
+- Upstream isolation, Go race tests, Swift contracts and signed bundle checks
+  passed. All 46 engine files matched the pin. Native Analyze and uninstall
+  tests used disposable fixtures. The dashboard store accepted three live
+  samples and reported a two-second update interval.
+- Build with the installed 26.5 SDK when the 27.2 command-line SDK lacks
+  SwiftUI macros. Run the suite in a short checkout under the home directory,
+  with the macOS temporary directory outside any repository and `umask 022`
+  for the audit fixture that explicitly checks a new file's 0644 mode.
+  The repository check used `go vet` and upstream Windows `0f9b1113`.
+- The Bats stage passed on the second run. With the fixture umask on the
+  third run, the Go, module, integration and local installation stages passed.
+  One nightly update and three Trash timeout cases failed under parallel load
+  on that run; all four passed unchanged when rerun serially.
 
 ## Verification of the 2026-12-05 snapshot
 

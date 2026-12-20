@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 const (
@@ -48,7 +51,11 @@ func shouldUseJSONOutput(forceJSON bool, stdout *os.File) bool {
 }
 
 type tickMsg struct{}
-type animTickMsg struct{}
+
+// animTickMsg carries the generation of the chain that scheduled it, so a tick
+// still in flight from before a hide/show toggle is dropped instead of
+// running alongside the new chain.
+type animTickMsg struct{ gen uint64 }
 
 type model struct {
 	collector     *Collector
@@ -61,8 +68,73 @@ type model struct {
 	lastUpdated   time.Time
 	collecting    bool
 	animFrame     int
-	catHidden     bool // true = hidden, false = visible
-	cpuCores      int  // how many CPU cores to list; 0 = all
+	animGen       uint64 // current animation chain; ticks from older chains are dropped
+	catHidden     bool   // true = hidden, false = visible
+	cpuCores      int    // how many CPU cores to list; 0 = all
+	metricsRev    uint64
+	bodyCache     *statusBodyCache
+}
+
+type statusBodyCache struct {
+	valid         bool
+	rev           uint64
+	width         int
+	height        int
+	cpuCores      int
+	fullCollected bool
+	catHidden     bool
+	errMessage    string
+	body          textBlock
+}
+
+// textBlock is rendered text split into lines, with each line's display
+// width measured once. The card body is most of a frame, and an animation
+// tick changes only the mascot above it.
+type textBlock struct {
+	lines  []string
+	widths []int
+	widest int
+}
+
+func newTextBlock(s string) textBlock {
+	lines := strings.Split(s, "\n")
+	block := textBlock{lines: lines, widths: make([]int, len(lines))}
+	for i, line := range lines {
+		block.widths[i] = ansi.StringWidth(line)
+		block.widest = max(block.widest, block.widths[i])
+	}
+	return block
+}
+
+// joinBlocksLeft is lipgloss.JoinVertical(lipgloss.Left, ...) over measured
+// blocks: every line padded with spaces to the widest. It also returns the
+// line count, which lipgloss.Height would count again.
+func joinBlocksLeft(blocks ...textBlock) (string, int) {
+	if len(blocks) == 1 {
+		return strings.Join(blocks[0].lines, "\n"), len(blocks[0].lines)
+	}
+	widest, lines, size := 0, 0, 0
+	for _, block := range blocks {
+		widest = max(widest, block.widest)
+		lines += len(block.lines)
+		for _, line := range block.lines {
+			size += len(line) + 1
+		}
+	}
+	var b strings.Builder
+	b.Grow(size + lines*widest)
+	for i, block := range blocks {
+		for j, line := range block.lines {
+			b.WriteString(line)
+			for range widest - block.widths[j] {
+				b.WriteByte(' ')
+			}
+			if i < len(blocks)-1 || j < len(block.lines)-1 {
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return b.String(), lines
 }
 
 // padViewToHeight ensures the rendered frame always overwrites the full
@@ -81,10 +153,13 @@ func padViewToHeight(view string, height int) string {
 }
 
 func newModel() model {
+	collector := NewCollector(processWatchOptionsFromFlags())
+	collector.skipTUIUnused = true
 	return model{
-		collector: NewCollector(processWatchOptionsFromFlags()),
+		collector: collector,
 		catHidden: loadCatHidden(),
 		cpuCores:  loadCPUCores(),
+		bodyCache: &statusBodyCache{},
 	}
 }
 
@@ -107,19 +182,32 @@ func validateFlags() error {
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(tickAfter(0), animTick())
+	if m.catHidden {
+		return tickAfter(0)
+	}
+	return tea.Batch(tickAfter(0), animTick(m.animGen))
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
+	case tea.KeyPressMsg:
+		key := msg.String()
+		// Enhanced terminals can send text even for modified key presses.
+		if msg.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModMeta|tea.ModHyper|tea.ModSuper) != 0 {
+			key = msg.Keystroke()
+		}
+		switch key {
 		case "q", "esc", "ctrl+c":
 			return m, tea.Quit
 		case "k":
 			// Toggle cat visibility and persist preference
 			m.catHidden = !m.catHidden
 			saveCatHidden(m.catHidden)
+			// Retire any tick still in flight; showing starts one fresh chain.
+			m.animGen++
+			if !m.catHidden {
+				return m, animTick(m.animGen)
+			}
 			return m, nil
 		case "c":
 			// Cycle how many CPU cores the card lists (2 → 4 → 8 → all) and persist.
@@ -146,6 +234,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !msg.data.CollectedAt.IsZero() {
 			m.metrics = msg.data
 			m.lastUpdated = msg.data.CollectedAt
+			m.metricsRev++
 		}
 		if msg.mode == collectionFull && msg.err == nil {
 			m.fullCollected = true
@@ -154,13 +243,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		delay := m.schedule.recordCompletion(msg, refreshInterval)
 		return m, tickAfter(delay)
 	case animTickMsg:
+		if m.catHidden || msg.gen != m.animGen {
+			return m, nil
+		}
 		m.animFrame++
-		return m, animTickWithSpeed(m.metrics.CPU.Usage)
+		return m, animTickWithSpeed(m.animGen, m.metrics.CPU.Usage)
 	}
 	return m, nil
 }
 
-func (m model) View() string {
+func (m model) View() tea.View {
+	view := tea.NewView(m.renderView())
+	view.AltScreen = true
+	return view
+}
+
+func (m model) renderView() string {
 	if !m.schedule.hasSnapshot {
 		return "Loading..."
 	}
@@ -178,39 +276,54 @@ func (m model) View() string {
 		termWidth,
 	)
 
-	renderFrame := func(cpuCores int) string {
-		var cardContent string
+	// Fast path for cat-animation ticks: cards, alert bar, and terminal size
+	// stay fixed across frames, so reuse cached rendered card body.
+	var body string
+	if m.bodyCache != nil && m.bodyCache.valid &&
+		m.bodyCache.rev == m.metricsRev &&
+		m.bodyCache.width == termWidth &&
+		m.bodyCache.height == m.height &&
+		m.bodyCache.cpuCores == m.cpuCores &&
+		m.bodyCache.fullCollected == m.fullCollected &&
+		m.bodyCache.catHidden == m.catHidden &&
+		m.bodyCache.errMessage == m.errMessage {
+		blocks := []textBlock{newTextBlock(header)}
+		if alertBar != "" {
+			blocks = append(blocks, newTextBlock(alertBar))
+		}
+		if mole != "" {
+			blocks = append(blocks, newTextBlock(mole))
+		}
+		blocks = append(blocks, m.bodyCache.body)
+		output, lines := joinBlocksLeft(blocks...)
+		if m.height > 0 && lines > m.height {
+			return padViewToHeight(renderTerminalTooSmall(termWidth, m.height), m.height)
+		}
+		if lines < m.height {
+			output += strings.Repeat("\n", m.height-lines)
+		}
+		return output
+	}
+
+	buildBody := func(cpuCores int) string {
 		if termWidth <= 80 {
 			cardWidth := termWidth
 			if cardWidth > 2 {
 				cardWidth -= 2
 			}
 			cards := buildCards(m.metrics, cardWidth, cpuCores, m.fullCollected)
-
-			var rendered []string
+			rendered := make([]string, 0, len(cards)*2)
 			for i, c := range cards {
 				if i > 0 {
 					rendered = append(rendered, "")
 				}
 				rendered = append(rendered, renderCard(c, cardWidth))
 			}
-			cardContent = lipgloss.JoinVertical(lipgloss.Left, rendered...)
-		} else {
-			cardWidth := max(24, termWidth/2-4)
-			cards := buildCards(m.metrics, cardWidth, cpuCores, m.fullCollected)
-			cardContent = renderTwoColumns(cards, termWidth)
+			return lipgloss.JoinVertical(lipgloss.Left, rendered...)
 		}
-
-		// Combine header, mole, and cards with consistent spacing
-		parts := []string{header}
-		if alertBar != "" {
-			parts = append(parts, alertBar)
-		}
-		if mole != "" {
-			parts = append(parts, mole)
-		}
-		parts = append(parts, cardContent)
-		return lipgloss.JoinVertical(lipgloss.Left, parts...)
+		cardWidth := max(24, termWidth/2-4)
+		cards := buildCards(m.metrics, cardWidth, cpuCores, m.fullCollected)
+		return renderTwoColumns(cards, termWidth)
 	}
 
 	// Every extra core is another card row, and the frame has no scrollback: on
@@ -218,20 +331,39 @@ func (m model) View() string {
 	// Step the preference back down until the frame fits; the stored
 	// preference is untouched, so a taller window gets it back.
 	cpuCores := m.cpuCores
-	output := renderFrame(cpuCores)
+	body = buildBody(cpuCores)
+	assembleOutput := func(cardBody string) string {
+		parts := []string{header}
+		if alertBar != "" {
+			parts = append(parts, alertBar)
+		}
+		if mole != "" {
+			parts = append(parts, mole)
+		}
+		parts = append(parts, cardBody)
+		return lipgloss.JoinVertical(lipgloss.Left, parts...)
+	}
+	output := assembleOutput(body)
 	for m.height > 0 && lipgloss.Height(output) > m.height && cpuCores != cpuCoresCycle[0] {
 		cpuCores = smallerCPUCores(cpuCores)
-		output = renderFrame(cpuCores)
+		body = buildBody(cpuCores)
+		output = assembleOutput(body)
 	}
 	if m.height > 0 && lipgloss.Height(output) > m.height {
 		output = renderTerminalTooSmall(termWidth, m.height)
-	} else if hints := renderKeyHints(termWidth); hints != "" {
-		// Hints only use spare rows, so they never cost core rows or trigger
-		// the resize message.
-		withHints := lipgloss.JoinVertical(lipgloss.Left, output, "", hints)
-		if m.height <= 0 || lipgloss.Height(withHints) <= m.height {
-			output = withHints
-		}
+	}
+	// The reduced body is reusable even when the frame shows the size hint.
+	// The fast path still checks the assembled frame's height for each tick.
+	if m.bodyCache != nil {
+		m.bodyCache.valid = true
+		m.bodyCache.rev = m.metricsRev
+		m.bodyCache.width = termWidth
+		m.bodyCache.height = m.height
+		m.bodyCache.cpuCores = m.cpuCores
+		m.bodyCache.fullCollected = m.fullCollected
+		m.bodyCache.catHidden = m.catHidden
+		m.bodyCache.errMessage = m.errMessage
+		m.bodyCache.body = newTextBlock(body)
 	}
 	return padViewToHeight(output, m.height)
 }
@@ -246,14 +378,14 @@ func tickAfter(delay time.Duration) tea.Cmd {
 	return tea.Tick(delay, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
-func animTick() tea.Cmd {
-	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return animTickMsg{} })
+func animTick(gen uint64) tea.Cmd {
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return animTickMsg{gen: gen} })
 }
 
-func animTickWithSpeed(cpuUsage float64) tea.Cmd {
+func animTickWithSpeed(gen uint64, cpuUsage float64) tea.Cmd {
 	// Higher CPU = faster animation.
 	interval := max(300-int(cpuUsage*2.5), 50)
-	return tea.Tick(time.Duration(interval)*time.Millisecond, func(time.Time) tea.Msg { return animTickMsg{} })
+	return tea.Tick(time.Duration(interval)*time.Millisecond, func(time.Time) tea.Msg { return animTickMsg{gen: gen} })
 }
 
 // runJSONMode collects metrics once and outputs as JSON.
@@ -305,7 +437,8 @@ func hasCoreMetrics(data MetricsSnapshot) bool {
 
 // runTUIMode runs the interactive terminal UI.
 func runTUIMode() {
-	p := tea.NewProgram(newModel(), tea.WithAltScreen())
+	// Lip Gloss already adapts the ANSI styles to the terminal's color profile.
+	p := tea.NewProgram(newModel(), tea.WithColorProfile(colorprofile.TrueColor))
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "system status error: %v\n", err)
 		os.Exit(1)
@@ -362,6 +495,10 @@ func parseArgs(args []string, stdout, stderr io.Writer) (int, bool) {
 	flag.CommandLine.Usage = func() {}
 
 	err := flag.CommandLine.Parse(args)
+	// Parse stops at the first non-flag, so anything left over was never read.
+	if err == nil && flag.CommandLine.NArg() > 0 {
+		err = fmt.Errorf("unexpected argument: %s", flag.CommandLine.Arg(0))
+	}
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		_, _ = fmt.Fprint(stdout, usageText)
@@ -380,7 +517,22 @@ func parseArgs(args []string, stdout, stderr io.Writer) (int, bool) {
 	return 0, true
 }
 
+// statusMaxProcs is the GOMAXPROCS mo status runs with. Its work is a burst
+// of small collectors once a second, mostly waiting on the kernel and on
+// child processes, which never hold a P. With one P per core (18 on an M5
+// Pro) each burst wakes and parks many scheduler threads, a fifth of Mole's
+// own CPU time; two keep a refresh as fast as with all cores, and one does
+// not (collection and rendering then wait on each other). A GOMAXPROCS the
+// user sets is kept.
+func statusMaxProcs(fromEnv bool, current int) int {
+	if fromEnv {
+		return current
+	}
+	return min(current, 2)
+}
+
 func main() {
+	runtime.GOMAXPROCS(statusMaxProcs(os.Getenv("GOMAXPROCS") != "", runtime.GOMAXPROCS(0)))
 	if code, keepGoing := parseArgs(os.Args[1:], os.Stdout, os.Stderr); !keepGoing {
 		os.Exit(code)
 	}

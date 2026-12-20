@@ -3171,6 +3171,81 @@ EOF
     [[ "$output" != *"UNEXPECTED_LAUNCHCTL"* ]]
 }
 
+# OpenCore Legacy Patcher's .pkg puts the app in /Library/Application Support/
+# Dortania and only symlinks it into /Applications, so the installed-app scan
+# and Spotlight miss it and its privileged helper looked orphaned (#2459).
+_run_oclp_helper_sweep() {
+    mole_test_fake_command mdfind
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 \
+        DRY_RUN=false MOLE_DRY_RUN=0 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+scan_installed_apps() { : > "$1"; }
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+should_protect_path() { return 1; }
+_privileged_helper_root_exists() { return 0; }
+# Spotlight and the installed-app scan miss the symlinked bundle, as in #2459.
+bundle_has_installed_app() { return 1; }
+_privileged_helper_is_developer_id_signed() { return 0; }
+mole_spotlight_answers_bundle_queries() { return 0; }
+
+tmp_dir="$(mktemp -d)"
+helper="$tmp_dir/com.dortania.opencore-legacy-patcher.privileged-helper"
+printf 'helper' > "$helper"
+
+_mole_materialize_bounded_sudo_find() {
+    if [[ "$3" == "/Library/PrivilegedHelperTools" ]]; then
+        printf '%s\0' "$helper" > "$1"
+    else
+        : > "$1"
+    fi
+}
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "${1:-}" in
+        true) return 0 ;;
+        du) printf '4 %s\n' "$helper" ;;
+        launchctl)
+            printf 'UNEXPECTED_LAUNCHCTL:%s\n' "$*"
+            return 0
+            ;;
+        *) command "$@" ;;
+    esac
+}
+safe_sudo_remove() {
+    printf 'REMOVED:%s\n' "$1"
+    return 0
+}
+
+clean_orphaned_system_services
+EOF
+}
+
+@test "clean_orphaned_system_services keeps the OpenCore Legacy Patcher helper while the app is installed (#2459)" {
+    mkdir -p "$HOME/Applications/OpenCore-Patcher.app"
+    _run_oclp_helper_sweep
+    rm -rf "$HOME/Applications/OpenCore-Patcher.app"
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" != *"REMOVED:"* ]] || return 1
+    [[ "$output" != *"UNEXPECTED_LAUNCHCTL"* ]] || return 1
+    [[ "$output" != *"Orphaned services · cleaned"* ]]
+}
+
+@test "clean_orphaned_system_services still reclaims the OpenCore Legacy Patcher helper once the app is gone (#2459)" {
+    rm -rf "$HOME/Applications/OpenCore-Patcher.app"
+    _run_oclp_helper_sweep
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"REMOVED:"*"com.dortania.opencore-legacy-patcher.privileged-helper"* ]] || return 1
+    [[ "$output" == *"Orphaned services · cleaned 1"* ]]
+}
+
 @test "clean_orphaned_system_services adds the removed services to the run totals (#2045)" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=false MOLE_DRY_RUN=0 /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -4553,6 +4628,53 @@ EOF
     [[ "$output" != *"Would remove orphaned service: "*"com.example.vendorapp.status.agent.plist"* ]] || return 1
 }
 
+@test "a service whose program is on an unplugged /Volumes disk is not orphaned" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 DRY_RUN=true /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { echo "debug: $*"; }
+should_protect_path() { return 1; }
+scan_installed_apps() { printf '%s\n' com.other.app > "$1"; }
+
+tmp_dir="$(mktemp -d)"
+offline="$tmp_dir/com.example.backuptool.daemon.plist"
+gone="$tmp_dir/com.example.goneapp.daemon.plist"
+doubled="$tmp_dir/com.example.syncagent.daemon.plist"
+/usr/libexec/PlistBuddy -c "Add :Program string /Volumes/MoleOfflineDisk/BackupTool.app/Contents/MacOS/backupd" "$offline" > /dev/null
+/usr/libexec/PlistBuddy -c "Add :Program string //Volumes/MoleOfflineDisk/SyncAgent/syncd" "$doubled" > /dev/null
+/usr/libexec/PlistBuddy -c "Add :Program string $tmp_dir/missing-daemon" "$gone" > /dev/null
+[[ ! -e /Volumes/MoleOfflineDisk ]] || exit 1
+
+sudo() {
+  if [[ "$1" == "-n" && "$2" == "true" ]]; then
+    return 0
+  fi
+  [[ "${1:-}" == "-n" ]] && shift
+  if [[ "$1" == "find" ]]; then
+    case "$2" in
+      /Library/LaunchDaemons) printf '%s\0' "$offline" "$doubled" "$gone" ;;
+      *) : ;;
+    esac
+    return 0
+  fi
+  command "$@"
+}
+
+clean_orphaned_system_services
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Found 1 orphaned"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"Would remove orphaned service: "*"com.example.goneapp.daemon.plist"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Would remove orphaned service: "*"com.example.backuptool.daemon.plist"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Would remove orphaned service: "*"com.example.syncagent.daemon.plist"* ]] || { echo "$output"; return 1; }
+}
+
 @test "an unreadable installed-app list keeps a service whose program is gone, and a signal cancels (#2111)" {
     # Positive control: a scan that succeeds and claims nothing leaves the
     # helper orphaned, so the fixture does reach the label check.
@@ -4836,6 +4958,35 @@ EOF
     # stub remover keeps its own narrow guards plus a raw rm/rmdir.
     [[ "$output" == *"validate_dir_rc=1"* ]] || return 1
     [[ "$output" == *"validate_plist_rc=1"* ]] || return 1
+}
+
+@test "container stub sink keeps the metadata plist when its sibling listing fails" {
+    # The sink's own sibling check used to pipe find into grep -q under
+    # pipefail, so a failing find read as "no siblings" and the plist of a
+    # container that still held Data/ was removed before rmdir refused.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+
+stub="$HOME/Library/Containers/com.macpaw.CleanMyMac-sink-unknown"
+plist="$stub/.com.apple.containermanagerd.metadata.plist"
+mkdir -p "$stub/Data"
+touch "$plist"
+
+find() { return 1; }
+rc=0
+_remove_verified_container_stub "$stub" "$plist" > /dev/null 2>&1 || rc=$?
+unset -f find
+echo "rc=$rc"
+[[ -f "$plist" ]] && echo "plist=kept" || echo "plist=removed"
+[[ -d "$stub/Data" ]] && echo "data=kept" || echo "data=removed"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"rc=1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"plist=kept"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"data=kept"* ]] || { echo "$output"; return 1; }
 }
 
 @test "clean_orphaned_container_stubs preserves container when app is installed" {
@@ -5286,4 +5437,86 @@ EOF
     # The per-candidate work runs under the "Checking" spinner, and the
     # result line prints only after that spinner stops.
     [[ "$order" == *"START:Checking orphaned system services...|SIZED|"*"STOP|PRINTED"* ]] || { echo "$order"; return 1; }
+}
+
+@test "scan_installed_apps keeps batch IDs aligned when an earlier plist appears mid-scan" {
+    run env HOME="$BATS_TEST_TMPDIR" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+
+# Fix discovery order and keep the host's applications out of the batch.
+mkdir -p "$HOME/bin" "$HOME/Applications/"{Alpha,Beta}.app/Contents
+cat > "$HOME/bin/find" <<'FIND'
+#!/bin/bash
+if [[ $1 == "$HOME/Applications" ]]; then
+    printf '%s\n' "$HOME/Applications/Alpha.app" "$HOME/Applications/Beta.app"
+fi
+FIND
+chmod +x "$HOME/bin/find"
+export PATH="$HOME/bin:$PATH"
+alpha="$HOME/Applications/Alpha.app/Contents/Info.plist"
+beta="$HOME/Applications/Beta.app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.beta" "$beta" >/dev/null
+_mole_plutil_batch_extract_cfbundle_ids() {
+    [[ $# -eq 3 && $3 == "$beta" ]] || return 1
+    /usr/bin/plutil -extract CFBundleIdentifier raw "$beta" > "$1" || return 1
+    # Alpha finishes installing after only Beta was submitted.
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.alpha" "$alpha" >/dev/null
+}
+scan_installed_apps "$HOME/cold"
+create_temp_dir() { return 1; }
+scan_installed_apps "$HOME/warm"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -Fxq "com.example.alpha" "$BATS_TEST_TMPDIR/cold"
+    grep -Fxq "com.example.beta" "$BATS_TEST_TMPDIR/cold"
+    cmp "$BATS_TEST_TMPDIR/cold" "$BATS_TEST_TMPDIR/warm"
+}
+
+@test "installed app bundle scan batches Info.plist reads and preserves fail-closed fallback" {
+    rm -rf "${HOME:?}/Applications" "${HOME:?}/.cache/mole"
+    mkdir -p "$HOME/Applications/Alpha.app/Contents" \
+        "$HOME/Applications/Beta.app/Contents" \
+        "$HOME/Applications/NoId.app/Contents"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.alpha" \
+        "$HOME/Applications/Alpha.app/Contents/Info.plist" >/dev/null
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.beta" \
+        "$HOME/Applications/Beta.app/Contents/Info.plist" >/dev/null
+    /usr/libexec/PlistBuddy -c "Add :CFBundleName string NoId" \
+        "$HOME/Applications/NoId.app/Contents/Info.plist" >/dev/null
+
+    local installed_out="$HOME/installed_bundles.txt"
+    local batch_calls_log="$HOME/batch_calls.log"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" INSTALLED_OUT="$installed_out" BATCH_LOG="$batch_calls_log" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+_orig_batch=$(declare -f _mole_plutil_batch_extract_cfbundle_ids)
+eval "${_orig_batch/_mole_plutil_batch_extract_cfbundle_ids ()/_mole_plutil_batch_extract_cfbundle_ids_orig ()}"
+_mole_plutil_batch_extract_cfbundle_ids() {
+    printf 'BATCH:%d\n' $(($# - 2)) >> "$BATCH_LOG"
+    _mole_plutil_batch_extract_cfbundle_ids_orig "$@"
+}
+scan_installed_apps "$INSTALLED_OUT"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qx "com.example.alpha" "$installed_out"
+    grep -qx "com.example.beta" "$installed_out"
+    ! grep -qx "NoId" "$installed_out" || return 1
+    grep -q "^BATCH:" "$batch_calls_log"
+
+    # Corrupt plist must still fail a cold scan closed.
+    rm -rf "${HOME:?}/.cache/mole"
+    mkdir -p "$HOME/Applications/Broken.app/Contents"
+    printf 'not a valid plist' > "$HOME/Applications/Broken.app/Contents/Info.plist"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" INSTALLED_OUT="$installed_out" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+scan_installed_apps "$INSTALLED_OUT"
+EOF
+    [ "$status" -ne 0 ]
 }

@@ -220,6 +220,13 @@ case "$action" in
         eval "${original/#_mole_trash_target_still_safe /_analyze_original_trash_guard }"
         _mole_trash_target_still_safe() {
             _analyze_original_trash_guard "$@" || return $?
+            # Sizing can take seconds. Honor both the original rules and any
+            # added since, and refuse the move if the new list cannot be read.
+            local -a reviewed_patterns=("${WHITELIST_PATTERNS[@]}")
+            load_mole_whitelist "$HOME" || return 1
+            if [[ ${#reviewed_patterns[@]} -gt 0 ]]; then
+                WHITELIST_PATTERNS+=("${reviewed_patterns[@]}")
+            fi
             analyze_check_selection || return 1
             [[ "$(mole_deletion_identity "$target")" == "$identity" ]] || return 1
             _mole_path_matches_identity "$target" "$parent" "$parent_id" "$target_id"

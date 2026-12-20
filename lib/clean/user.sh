@@ -2,7 +2,11 @@
 # User Data Cleanup Module
 set -euo pipefail
 
-_mole_user_module_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_mole_user_module_dir="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 # shellcheck disable=SC1090
 source "$_mole_user_module_dir/purge_shared.sh"
 # shellcheck disable=SC1090
@@ -71,7 +75,7 @@ clean_trash() {
             # Each item is measured; one large folder takes over a second.
             start_section_spinner "Measuring Trash..."
             while IFS= read -r -d '' trash_item; do
-                [[ -e "$trash_item" ]] || continue
+                [[ -e "$trash_item" || -L "$trash_item" ]] || continue
                 if is_path_whitelisted "$trash_item" 2> /dev/null ||
                     (declare -f holds_compiled_model_cache > /dev/null 2>&1 &&
                         holds_compiled_model_cache "$trash_item" 2> /dev/null); then
@@ -166,6 +170,40 @@ clean_trash() {
     fi
 }
 
+# Check whether a candidate user-cache root overlaps an env-relocated tool home
+# (CARGO_HOME, RUSTUP_HOME) so the generic ~/Library/Caches/* sweep never wipes
+# tool binaries, credentials or installed toolchains when relocated there.
+_user_cache_overlaps_relocated_tool_home() {
+    local candidate="${1%/}"
+    local candidate_physical="${2:-}"
+    local raw_home trimmed home_physical candidate_probe home_probe
+    for raw_home in "${CARGO_HOME:-}" "${RUSTUP_HOME:-}"; do
+        [[ -n "$raw_home" && "$raw_home" == /* ]] || continue
+        case "$raw_home" in
+            *'/../'* | */.. | .. | *$'\n'* | *$'\r'*) continue ;;
+        esac
+        trimmed="${raw_home%/}"
+        [[ -n "$trimmed" ]] || continue
+        home_physical=""
+        if [[ -d "$trimmed" ]]; then
+            home_physical=$(cd -P "$trimmed" 2> /dev/null && pwd -P) || home_physical=""
+        fi
+        for candidate_probe in "$candidate" "$candidate_physical"; do
+            [[ -n "$candidate_probe" ]] || continue
+            for home_probe in "$trimmed" "$home_physical"; do
+                [[ -n "$home_probe" ]] || continue
+                case "$home_probe" in
+                    "$candidate_probe" | "$candidate_probe"/*) return 0 ;;
+                esac
+                case "$candidate_probe" in
+                    "$home_probe"/*) return 0 ;;
+                esac
+            done
+        done
+    done
+    return 1
+}
+
 # Re-resolve the Deno root at the deletion boundary and refuse any candidate
 # that has become it, or that now contains it. Excluding the root while the
 # candidate list is built only proves where it pointed at that moment: a
@@ -182,6 +220,9 @@ _user_cache_deno_delete_guard() {
     local candidate_physical=""
     if [[ -d "$candidate" ]]; then
         candidate_physical=$(cd -P "$candidate" 2> /dev/null && pwd -P) || return 1
+    fi
+    if _user_cache_overlaps_relocated_tool_home "$candidate" "$candidate_physical"; then
+        return 1
     fi
     local deno_physical=""
     if [[ -d "$deno_root" ]]; then
@@ -247,13 +288,113 @@ _user_cache_root_held_by_singleton() {
     return 1
 }
 
+# Return 0 if a user cache root directly is or shallowly holds a UNIX socket
+# (so daemon tools such as cua-driver or docker-secrets-engine keep their
+# active socket paths), 1 when conclusively socket-free, or signal status >=128.
+_user_cache_holds_socket() {
+    local candidate="${1:-}"
+    [[ -S "$candidate" ]] && return 0
+    [[ -d "$candidate" && ! -L "$candidate" ]] || return 1
+    local sock_path="" find_rc=0
+    sock_path=$(run_with_timeout "${MOLE_TIMEOUT_MEDIUM_PROBE_SEC:-2}" \
+        "$FIND_BSD" "$candidate" -maxdepth 2 -type s -print -quit 2> /dev/null) || find_rc=$?
+    if mole_rc_signal "$find_rc"; then
+        return "$find_rc"
+    fi
+    [[ $find_rc -eq 0 && -z "$sock_path" ]] && return 1
+    return 0
+}
+
+# Batch-scan candidate user cache directories for shallow UNIX sockets in a single
+# find invocation so clean_user_essentials does not fork run_with_timeout + find
+# once per folder during batch filtering. Sets _MOLE_USER_CACHE_SOCKET_BATCH_READY
+# and _MOLE_USER_CACHE_SOCKET_MATCHES in the caller scope. On timeout or find
+# failure, leaves batch-ready false so _user_cache_delete_guard falls back to
+# per-directory probing; signals propagate immediately.
+_user_cache_batch_scan_sockets() {
+    _MOLE_USER_CACHE_SOCKET_BATCH_READY=false
+    _MOLE_USER_CACHE_SOCKET_MATCHES=$'\n'
+    local -a dir_targets=()
+    local candidate
+    for candidate in "$@"; do
+        if [[ -S "$candidate" ]]; then
+            _MOLE_USER_CACHE_SOCKET_MATCHES+="${candidate}"$'\n'
+        elif [[ -d "$candidate" && ! -L "$candidate" ]]; then
+            dir_targets+=("$candidate")
+        fi
+    done
+
+    if [[ ${#dir_targets[@]} -eq 0 ]]; then
+        _MOLE_USER_CACHE_SOCKET_BATCH_READY=true
+        return 0
+    fi
+
+    local sock_output="" find_rc=0
+    sock_output=$(run_with_timeout "${MOLE_TIMEOUT_MEDIUM_PROBE_SEC:-2}" \
+        "$FIND_BSD" "${dir_targets[@]}" -maxdepth 2 -type s -print 2> /dev/null) || find_rc=$?
+    if mole_rc_signal "$find_rc"; then
+        return "$find_rc"
+    fi
+    [[ $find_rc -eq 0 ]] || return 0
+
+    if [[ -n "$sock_output" ]]; then
+        local sock_path dir_target
+        while IFS= read -r sock_path; do
+            [[ -n "$sock_path" ]] || continue
+            for dir_target in "${dir_targets[@]}"; do
+                case "$sock_path" in
+                    "$dir_target" | "$dir_target"/*)
+                        if [[ "$_MOLE_USER_CACHE_SOCKET_MATCHES" != *$'\n'"$dir_target"$'\n'* ]]; then
+                            _MOLE_USER_CACHE_SOCKET_MATCHES+="${dir_target}"$'\n'
+                        fi
+                        break
+                        ;;
+                esac
+            done
+        done <<< "$sock_output"
+    fi
+
+    _MOLE_USER_CACHE_SOCKET_BATCH_READY=true
+    return 0
+}
+
+# Final-sink callback for User app cache removals: keep Deno/tool-home guards
+# and recheck shallow sockets after sizing before safe_remove unlinks.
+_user_cache_final_guard() {
+    local candidate="${1:-}"
+    _user_cache_deno_delete_guard "$candidate" || return $?
+    local sock_rc=0
+    _user_cache_holds_socket "$candidate" || sock_rc=$?
+    if [[ $sock_rc -eq 0 ]]; then
+        return 1
+    elif mole_rc_signal "$sock_rc"; then
+        return "$sock_rc"
+    fi
+    return 0
+}
+
 # Delete-time callback for the User app cache sweep: the Deno root check, whose
-# refusal stops the batch, then the browser lock of this root, whose refusal
-# skips only it, so a browser started during the sweep keeps its cache.
+# refusal stops the batch, then shallow UNIX sockets and the browser lock of
+# this root, whose refusals skip only this candidate.
 _user_cache_delete_guard() {
     local candidate="${1:-}"
     _MOLE_SAFE_CLEAN_SKIP_PATH=""
     _user_cache_deno_delete_guard "$candidate" || return $?
+    if [[ "${_MOLE_USER_CACHE_SOCKET_BATCH_READY:-false}" == "true" ]]; then
+        if [[ -S "$candidate" || "${_MOLE_USER_CACHE_SOCKET_MATCHES:-}" == *$'\n'"$candidate"$'\n'* ]]; then
+            _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
+            return 1
+        fi
+    else
+        local sock_rc=0
+        _user_cache_holds_socket "$candidate" || sock_rc=$?
+        if [[ $sock_rc -eq 0 ]]; then
+            _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
+            return 1
+        elif mole_rc_signal "$sock_rc"; then
+            return "$sock_rc"
+        fi
+    fi
     _user_cache_root_held_by_singleton "$candidate" || return 0
     _MOLE_SAFE_CLEAN_SKIP_PATH="$candidate"
     return 1
@@ -339,6 +480,10 @@ clean_user_essentials() {
     fi
     local -a user_cache_targets=()
     local user_cache_target
+    local caches_physical_root=""
+    if [[ -d "$HOME/Library/Caches" ]]; then
+        caches_physical_root=$(cd -P "$HOME/Library/Caches" 2> /dev/null && pwd -P) || caches_physical_root=""
+    fi
     if [[ "$deno_cache_root_valid" == "true" ]]; then
         for user_cache_target in "$HOME/Library/Caches"/*; do
             [[ -e "$user_cache_target" || -L "$user_cache_target" ]] || continue
@@ -355,7 +500,8 @@ clean_user_essentials() {
             # `brew cleanup` for downloads, like Mole Mac's downloads-only row.
             case "${user_cache_target##*/}" in
                 # The Browsers row owns Ardia's Chromium caches. Keep its Sparkle state.
-                Google | mbx | Homebrew | com.ardia.browser) continue ;;
+                # TypeScript's typings cache is owned by clean_dev_frontend with editor guards.
+                Google | mbx | Homebrew | com.ardia.browser | typescript | TypeScript) continue ;;
             esac
             # Another Chromium browser keeps its live cache in a plain folder
             # here the way Chrome does under Google; leave it while that
@@ -367,10 +513,20 @@ clean_user_essentials() {
             case "$deno_cache_root" in
                 "$user_cache_target" | "$user_cache_target"/*) continue ;;
             esac
-            if [[ -n "$deno_physical_root" && -d "$user_cache_target" ]]; then
-                local user_cache_physical_target=""
-                user_cache_physical_target=$(cd -P "$user_cache_target" 2> /dev/null && pwd -P) ||
-                    user_cache_physical_target=""
+            local user_cache_physical_target=""
+            if [[ -L "$user_cache_target" || -z "$caches_physical_root" ]]; then
+                if [[ -d "$user_cache_target" ]]; then
+                    user_cache_physical_target=$(cd -P "$user_cache_target" 2> /dev/null && pwd -P) ||
+                        user_cache_physical_target=""
+                fi
+            elif [[ -d "$user_cache_target" ]]; then
+                user_cache_physical_target="${caches_physical_root%/}/${user_cache_target##*/}"
+            fi
+            if _user_cache_overlaps_relocated_tool_home "$user_cache_target" "$user_cache_physical_target"; then
+                debug_log "User app cache: kept ${user_cache_target##*/}, holds relocated Rust tool home"
+                continue
+            fi
+            if [[ -n "$deno_physical_root" && -n "$user_cache_physical_target" ]]; then
                 case "$deno_physical_root" in
                     "$user_cache_physical_target" | "$user_cache_physical_target"/*) continue ;;
                 esac
@@ -379,11 +535,19 @@ clean_user_essentials() {
         done
     fi
     if [[ ${#user_cache_targets[@]} -gt 0 ]]; then
+        local _MOLE_USER_CACHE_SOCKET_BATCH_READY=false
+        local _MOLE_USER_CACHE_SOCKET_MATCHES=$'\n'
+        local batch_sock_rc=0
+        _user_cache_batch_scan_sockets "${user_cache_targets[@]}" || batch_sock_rc=$?
+        if mole_rc_signal "$batch_sock_rc"; then
+            stop_section_spinner
+            return "$batch_sock_rc"
+        fi
         local user_cache_rc=0
         # Ask twice on purpose: safe_clean_guarded filters the batch, and the
         # sink guard re-asks after every other check, immediately before rm,
         # because safe_remove does real work between the two.
-        local _MOLE_SAFE_REMOVE_FINAL_GUARD=_user_cache_deno_delete_guard
+        local _MOLE_SAFE_REMOVE_FINAL_GUARD=_user_cache_final_guard
         safe_clean_guarded _user_cache_delete_guard \
             "${user_cache_targets[@]}" "User app cache" || user_cache_rc=$?
         if [[ $user_cache_rc -eq 75 ]]; then
@@ -1368,7 +1532,8 @@ clean_app_caches() {
     # Do not clean ~/Library/Autosave Information by default: it can contain
     # recoverable user documents, not only disposable cache data.
     safe_clean ~/Library/IdentityCaches/* "Identity caches" || true
-    safe_clean ~/Library/Suggestions/* "Siri suggestions cache" || true
+    # Do not clean ~/Library/Suggestions: Siri Suggestions and Visual Intelligence
+    # keep active state here that macOS does not always rebuild cleanly (#2504).
     # Do not clean ~/Library/Calendars/Calendar Cache*: CalendarAgent keeps this
     # SQLite index open in the background. Deleting it while the daemon is
     # running can crash Calendar.app until logout/login (#1508). Apple treats
@@ -1385,8 +1550,9 @@ clean_app_caches() {
 
     # Sandboxed app caches
     _clean_wallpaper_renders || return $?
-    safe_clean ~/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches/* "Media analysis cache"
-    safe_clean ~/Library/Containers/com.apple.mediaanalysisd/Data/tmp/* "Media analysis temp files"
+    # Do not clean com.apple.mediaanalysisd (Data/Library/Caches or Data/tmp):
+    # wiping its temp/index state breaks macOS Visual Intelligence / Siri screen
+    # shortcut ("OCR models not yet compiled") until Siri is reset or macOS updates (#2504).
     safe_clean ~/Library/Containers/com.apple.AppStore/Data/Library/Caches/* "App Store cache"
     safe_clean ~/Library/Containers/com.apple.configurator.xpc.InternetService/Data/tmp/* "Apple Configurator temp files"
     safe_clean ~/Library/Containers/com.apple.wallpaper.extension.aerials/Data/tmp/* "Wallpaper aerials temp files"
@@ -1541,6 +1707,22 @@ clean_handoff_pasteboard_cache() {
     note_activity
 }
 
+# Return 0 when readable dir $1 has at least one child (or cannot be inspected cheaply).
+_mole_dir_has_entries() {
+    local dir="$1"
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    if [[ -r "$dir" && -x "$dir" ]]; then
+        local glob_state
+        glob_state=$(shopt -p nullglob dotglob || true)
+        shopt -s nullglob dotglob
+        local -a children=("$dir"/*)
+        eval "$glob_state"
+        [[ ${#children[@]} -gt 0 ]]
+        return $?
+    fi
+    return 0
+}
+
 # Process a single container cache directory.
 process_container_cache() {
     local container_dir="$1"
@@ -1554,8 +1736,10 @@ process_container_cache() {
         return 0
     fi
     local cache_dir="$container_dir/Data/Library/Caches"
-    [[ -d "$cache_dir" ]] || return 0
-    [[ -L "$cache_dir" ]] && return 0
+    # Unreadable caches (TCC-protected containers) fail the bounded listing
+    # anyway; each failed find costs ~0.1s and they number in the hundreds.
+    [[ -r "$cache_dir" ]] || return 0
+    _mole_dir_has_entries "$cache_dir" || return 0
     local -a _MOLE_CONTAINER_CACHE_ENTRIES=()
     local scan_rc=0
     _container_cache_list_entries "$cache_dir" "${2:-}" || scan_rc=$?
@@ -1686,8 +1870,41 @@ clean_group_container_caches() {
                 ;;
         esac
 
-        # Skip Safari Web Extension containers: cleaning their caches triggers
-        # extension reinitialization and can launch Safari unexpectedly.
+        local normalized_id="$container_id"
+        [[ "$normalized_id" == group.* ]] && normalized_id="${normalized_id#group.}"
+
+        local protected_container=false
+        if should_protect_data "$container_id" 2> /dev/null ||
+            { [[ "$normalized_id" != "$container_id" ]] && should_protect_data "$normalized_id" 2> /dev/null; }; then
+            protected_container=true
+        fi
+
+        local -a candidates=(
+            "$container_dir/Logs"
+            "$container_dir/Library/Logs"
+        )
+        if [[ "$protected_container" != "true" ]]; then
+            candidates+=(
+                "$container_dir/tmp"
+                "$container_dir/Library/tmp"
+                "$container_dir/Caches"
+                "$container_dir/Library/Caches"
+            )
+        fi
+
+        local candidate
+        local -a active_candidates=()
+        for candidate in "${candidates[@]}"; do
+            _mole_dir_has_entries "$candidate" || continue
+            if is_path_whitelisted "$candidate" 2> /dev/null; then
+                continue
+            fi
+            active_candidates+=("$candidate")
+        done
+        [[ ${#active_candidates[@]} -gt 0 ]] || continue
+
+        # Skip Safari Web Extension containers only when this group container actually
+        # has non-empty cache/log directories to inspect.
         if [[ -d "$HOME/Library/Containers/$container_id" ]]; then
             local _ext_match=false
             local _ext_entry
@@ -1717,37 +1934,11 @@ clean_group_container_caches() {
                 continue
             fi
         fi
-        local normalized_id="$container_id"
-        [[ "$normalized_id" == group.* ]] && normalized_id="${normalized_id#group.}"
 
-        local protected_container=false
-        if should_protect_data "$container_id" 2> /dev/null || should_protect_data "$normalized_id" 2> /dev/null; then
-            protected_container=true
-        fi
-
-        local -a candidates=(
-            "$container_dir/Logs"
-            "$container_dir/Library/Logs"
-        )
-        if [[ "$protected_container" != "true" ]]; then
-            candidates+=(
-                "$container_dir/tmp"
-                "$container_dir/Library/tmp"
-                "$container_dir/Caches"
-                "$container_dir/Library/Caches"
-            )
-        fi
-
-        local candidate
-        for candidate in "${candidates[@]}"; do
+        for candidate in "${active_candidates[@]}"; do
             if _mole_clean_section_budget_spent; then
                 total_size_partial=true
                 break
-            fi
-            [[ -d "$candidate" ]] || continue
-            [[ -L "$candidate" ]] && continue
-            if is_path_whitelisted "$candidate" 2> /dev/null; then
-                continue
             fi
 
             local item
@@ -2899,7 +3090,7 @@ clean_application_support_logs() {
         else
             local app_name_lower
             mole_ascii_lowercase app_name_lower "$app_name"
-            if should_protect_data "$app_name_lower"; then
+            if [[ "$app_name_lower" != "$app_name" ]] && should_protect_data "$app_name_lower"; then
                 is_protected=true
             fi
         fi
@@ -2909,14 +3100,6 @@ clean_application_support_logs() {
         if is_critical_system_component "$app_name"; then
             continue
         fi
-        if app_support_dir_in_use "$app_dir"; then
-            debug_log "Application Support: kept $app_name caches, the app is running"
-            continue
-        fi
-        # Application Support can hold licenses, databases, offline assets and
-        # session state. Keep this generic pass to explicit, regenerable cache
-        # subtrees only; app-specific log/cache cleanup belongs in allowlisted
-        # app modules above.
         local -a start_candidates=(
             "$app_dir/Code Cache"
             "$app_dir/GPUCache"
@@ -2933,11 +3116,25 @@ clean_application_support_logs() {
                 "$app_dir/CachedData"
             )
         fi
+        local -a non_empty_candidates=()
         for candidate in "${start_candidates[@]}"; do
+            _mole_dir_has_entries "$candidate" || continue
+            if should_protect_path "$candidate" 2> /dev/null || is_path_whitelisted "$candidate" 2> /dev/null; then
+                continue
+            fi
+            non_empty_candidates+=("$candidate")
+        done
+        [[ ${#non_empty_candidates[@]} -gt 0 ]] || continue
+        if app_support_dir_in_use "$app_dir"; then
+            debug_log "Application Support: kept $app_name caches, the app is running"
+            continue
+        fi
+        # Application Support can hold licenses, databases, offline assets and
+        # session state. Keep this generic pass to explicit, regenerable cache
+        # subtrees only; app-specific log/cache cleanup belongs in allowlisted
+        # app modules above.
+        for candidate in "${non_empty_candidates[@]}"; do
             if [[ -d "$candidate" ]]; then
-                if should_protect_path "$candidate" 2> /dev/null || is_path_whitelisted "$candidate" 2> /dev/null; then
-                    continue
-                fi
                 # The app may have started while earlier candidates were sized.
                 if app_support_dir_in_use "$app_dir"; then
                     debug_log "Application Support: kept $app_name caches, the app started"
@@ -3038,7 +3235,7 @@ clean_application_support_logs() {
         local container_path="$HOME/Library/Group Containers/$container"
         local -a gc_candidates=("$container_path/Logs" "$container_path/Library/Logs")
         for candidate in "${gc_candidates[@]}"; do
-            if [[ -d "$candidate" ]]; then
+            if _mole_dir_has_entries "$candidate"; then
                 # Quick count check - skip if too many items
                 local quick_count
                 quick_count=$(app_support_entry_count_capped "$candidate" 1 101)
@@ -3625,7 +3822,9 @@ agent_worktree_containers() {
             [[ "$already_scanned" == "false" ]] || continue
             listed_containers+=("$container")
             _mole_print_container_once "$container"
-        done < <(run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" command find "$physical_root" -maxdepth 6 -type d -path "*/.claude/worktrees" -prune -print0 2> /dev/null)
+        done < <(run_with_timeout "$MOLE_TIMEOUT_PKG_CLEANUP_SEC" command find "$physical_root" -maxdepth 6 \
+            -type d \( -name node_modules -o -name .git -o -name target -o -name .build -o -name Pods -o -name .venv -o -name venv -o -name DerivedData -o -name __pycache__ \) -prune -o \
+            -type d -path "*/.claude/worktrees" -prune -print0 2> /dev/null)
     done
 
     # Repositories outside every root: a user's two clean worktrees held 2.5 GB
@@ -3759,6 +3958,9 @@ _mole_pnpm_review_paths() {
 }
 
 _large_prefetch_queue_rows() {
+    # Multi-GB pnpm stores have the slowest du walk; start them at t=0 so
+    # lighter rows overlap inside their wall-clock shadow.
+    _mole_pnpm_review_paths
     local android_avd_root="$HOME/.android/avd"
     [[ "${ANDROID_AVD_HOME:-}" == /* ]] && android_avd_root="$ANDROID_AVD_HOME"
     local android_sdk_root="$HOME/Library/Android/sdk"
@@ -3807,7 +4009,14 @@ _large_prefetch_queue_rows() {
         [[ -d "$path" && ! -L "$path" ]] || continue
         printf '%s\n' "$path"
     done
-    _mole_pnpm_review_paths
+    local jetbrains_support="$HOME/Library/Application Support/JetBrains"
+    if [[ -d "$jetbrains_support" && ! -L "$jetbrains_support" ]]; then
+        local jb_stale
+        while IFS= read -r jb_stale; do
+            [[ -n "$jb_stale" && -d "$jetbrains_support/$jb_stale" && ! -L "$jetbrains_support/$jb_stale" ]] || continue
+            printf '%s\n' "$jetbrains_support/$jb_stale"
+        done < <(jetbrains_stale_version_dirs "$jetbrains_support")
+    fi
 }
 
 # Measure the queued rows before the report runs, at most four at a time,
@@ -4220,7 +4429,7 @@ _check_large_file_candidates_body() {
         command -v tmutil > /dev/null 2>&1; then
         # Snapshots from other backup apps exist without Time Machine (#1916).
         local snapshot_include_tm=false snapshot_list snapshot_rows=""
-        if defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null | grep -qE '^[01]$'; then
+        if grep -qE '^[01]$' < <(defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null); then
             snapshot_include_tm=true
         fi
         local snapshot_rc=0

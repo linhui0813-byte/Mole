@@ -9,10 +9,19 @@ import (
 	"strings"
 	"sync/atomic"
 	"unicode"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // View renders the TUI.
-func (m model) View() string {
+func (m model) View() tea.View {
+	view := tea.NewView(m.viewContent())
+	view.AltScreen = true
+	return view
+}
+
+func (m model) viewContent() string {
 	var b strings.Builder
 	fmt.Fprintln(&b)
 
@@ -179,11 +188,13 @@ func (m model) View() string {
 		if len(m.largeFiles) == 0 {
 			if m.largeFilter != "" {
 				fmt.Fprintf(&b, "  No matches for %q\n", m.largeFilter)
+			} else if m.scanErr != "" {
+				m.writeScanErr(&b)
 			} else {
 				fmt.Fprintln(&b, "  No large files found")
 			}
 		} else {
-			viewport := calculateViewport(m.height, true)
+			viewport := m.listViewport(true)
 			start := max(m.largeOffset, 0)
 			end := min(start+viewport, len(m.largeFiles))
 			maxLargeSize := maxLargeFileSize(m.largeFiles)
@@ -234,6 +245,8 @@ func (m model) View() string {
 		if len(m.entries) == 0 {
 			if !m.inOverviewMode() && m.entryFilter != "" {
 				fmt.Fprintf(&b, "  No matches for %q\n", m.entryFilter)
+			} else if !m.inOverviewMode() && m.scanErr != "" {
+				m.writeScanErr(&b)
 			} else {
 				fmt.Fprintln(&b, "  Empty directory")
 			}
@@ -321,7 +334,7 @@ func (m model) View() string {
 			} else {
 				maxSize := maxDirEntrySize(m.entries)
 
-				viewport := calculateViewport(m.height, false)
+				viewport := m.listViewport(false)
 				indexWidth := max(2, len(strconv.Itoa(len(m.entries))))
 				barW := calculateBarWidth(m.width)
 				nameWidth := max(1, calculateNameWidth(m.width)-(indexWidth-2))
@@ -331,10 +344,20 @@ func (m model) View() string {
 				// up to 60 cols before leaving room for trailing hints (🧹/>1yr).
 				// Reserve just enough space for visible hints while keeping at
 				// least 24 cols for the name column.
+				var hintBuf [64]string
+				var visibleHints []string
 				if m.width >= 90 {
+					visibleCount := end - start
+					if visibleCount <= len(hintBuf) {
+						visibleHints = hintBuf[:visibleCount]
+					} else {
+						visibleHints = make([]string, visibleCount)
+					}
 					maxHintWidth := 0
 					for idx := start; idx < end; idx++ {
-						if hw := displayWidth(entryHintLabel(m.entries[idx])); hw > maxHintWidth {
+						label := entryHintLabel(m.entries[idx])
+						visibleHints[idx-start] = label
+						if hw := displayWidth(label); hw > maxHintWidth {
 							maxHintWidth = hw
 						}
 					}
@@ -402,7 +425,12 @@ func (m model) View() string {
 
 					displayIndex := idx + 1
 
-					hintLabel := entryHintLabel(entry)
+					var hintLabel string
+					if visibleHints != nil {
+						hintLabel = visibleHints[idx-start]
+					} else {
+						hintLabel = entryHintLabel(entry)
+					}
 					if m.width > 0 && m.width < (indexWidth-2)+nameWidth+barW+37+displayWidth(hintLabel) {
 						hintLabel = ""
 					}
@@ -472,8 +500,37 @@ func (m model) View() string {
 			fmt.Fprintf(&b, "%sApp bundle: only the bundle moves to Trash. Use %s to also remove its support files.%s\n",
 				colorYellow, uninstallCommandForApp(m.deleteTarget.Name), colorReset)
 		}
+	} else if lines := m.deleteNoticeLines(); len(lines) > 0 {
+		fmt.Fprintln(&b)
+		for _, line := range lines {
+			fmt.Fprintf(&b, "%s%s%s\n", colorYellow, line, colorReset)
+		}
 	}
 	return b.String()
+}
+
+// deleteNoticeLines wraps the Trash result notice to the terminal width. The
+// renderer clips each line at the right edge, so one long line hid the refusal
+// reason or log warning that follows a long path.
+func (m model) deleteNoticeLines() []string {
+	if m.deleteNotice == "" || m.inOverviewMode() || (m.deleteConfirm && m.deleteTarget != nil) {
+		return nil
+	}
+	notice := m.deleteNotice
+	if m.width > 0 {
+		notice = ansi.Wrap(notice, m.width, "/")
+	}
+	return strings.Split(notice, "\n")
+}
+
+// listViewport is calculateViewport less the rows the delete notice takes, so
+// the notice does not push the header off the top of the screen.
+func (m model) listViewport(isLargeFiles bool) int {
+	height := m.height
+	if lines := len(m.deleteNoticeLines()); lines > 0 && height > 0 {
+		height = max(height-lines-1, 1)
+	}
+	return calculateViewport(height, isLargeFiles)
 }
 
 func (m model) writeOverviewStatus(b *strings.Builder) {
@@ -619,6 +676,20 @@ func fitFooterHints(maxWidth int, hints []footerHint) string {
 	return join(active)
 }
 
+// The confirmation outlasts every optional hint, because the directory view
+// has no other place that confirms a copy. It is not priority 0: a footer
+// that has no room must drop it and not wrap.
+const copyNoticePriority = 100
+
+// Lowest priority, so the footer at 80 columns stays as it was before the
+// copy key.
+func (m model) copyHint() footerHint {
+	if m.copyNotice != "" {
+		return footerHint{m.copyNotice, copyNoticePriority}
+	}
+	return footerHint{"C Copy", 1}
+}
+
 func (m model) footerLine() string {
 	if m.inOverviewMode() {
 		if len(m.history) > 0 {
@@ -628,6 +699,7 @@ func (m model) footerLine() string {
 				{"R Refresh", 4},
 				{"O Open", 3},
 				{"P Preview", 2},
+				m.copyHint(),
 				{"F File", 1},
 				{"Esc Back", 0},
 				{"Q/Ctrl+C Quit", 0},
@@ -639,6 +711,7 @@ func (m model) footerLine() string {
 			{"R Refresh", 4},
 			{"O Open", 3},
 			{"P Preview", 2},
+			m.copyHint(),
 			{"F File", 1},
 			{"Esc/Q Quit", 0},
 		})
@@ -660,6 +733,7 @@ func (m model) footerLine() string {
 				{"Esc Clear filter", 0},
 				{"O Open", 3},
 				{"P Preview", 2},
+				m.copyHint(),
 				{"F File", 1},
 				{"⌫ Del", 0},
 				{"Q Quit", 0},
@@ -678,6 +752,7 @@ func (m model) footerLine() string {
 			{"R Refresh", 4},
 			{"O Open", 3},
 			{"P Preview", 2},
+			m.copyHint(),
 			{"F File", 1},
 			{delLabel, 0},
 			{escLabel, 0},
@@ -701,6 +776,7 @@ func (m model) footerLine() string {
 			{"Esc Clear filter", 0},
 			{"O Open", 3},
 			{"P Preview", 2},
+			m.copyHint(),
 			{"F File", 1},
 			{"⌫ Del", 0},
 			{"Q Quit", 0},
@@ -720,6 +796,7 @@ func (m model) footerLine() string {
 		{"R Refresh", 4},
 		{"O Open", 3},
 		{"P Preview", 2},
+		m.copyHint(),
 		{"F File", 1},
 		{delLabel, 0},
 	}
@@ -754,4 +831,16 @@ func calculateViewport(termHeight int, isLargeFiles bool) int {
 	}
 
 	return available
+}
+
+// writeScanErr wraps the scan error under its indent. The renderer clips each
+// line at the right edge, which hid the reason that follows a long path.
+func (m model) writeScanErr(b *strings.Builder) {
+	msg := m.scanErr
+	if m.width > 2 {
+		msg = ansi.Wrap(msg, m.width-2, "/")
+	}
+	for line := range strings.SplitSeq(msg, "\n") {
+		fmt.Fprintf(b, "  %s%s%s\n", colorYellow, line, colorReset)
+	}
 }

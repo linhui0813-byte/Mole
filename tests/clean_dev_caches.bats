@@ -708,6 +708,92 @@ EOF
     [[ "$output" == *"PRUNE_V10"* ]] || return 1
 }
 
+@test "clean_pnpm_stores discovers pnpm 11+ package-manager-store binaries newest-first and skips unusable ones (#2450)" {
+    local pms_old="$HOME/Library/pnpm/package-manager-store/v11/links/@pnpm/exe/10.34.5/hash1/bin"
+    local pms_new="$HOME/Library/pnpm/package-manager-store/v11/links/@pnpm/exe/10.34.10/hash2/bin"
+    local pms_bad="$HOME/custom-pnpm-home/package-manager-store/v11/links/@pnpm/exe/9.15.0/hash3/bin"
+    mkdir -p "$HOME/bin" "$pms_old" "$pms_new" "$pms_bad"
+
+    cat > "$HOME/bin/pnpm" <<'SCRIPT'
+#!/bin/bash
+if [[ "${1:-}" == "store" && "${2:-}" == "path" ]]; then
+    echo "$HOME/Library/pnpm/store/v11"
+    exit 0
+fi
+if [[ "${1:-}" == "store" && "${2:-}" == "prune" ]]; then
+    echo "PRUNE_V11"
+    exit 0
+fi
+exit 2
+SCRIPT
+    chmod +x "$HOME/bin/pnpm"
+
+    cat > "$pms_old/pnpm" <<'SCRIPT'
+#!/bin/bash
+if [[ "${1:-}" == "store" && "${2:-}" == "path" ]]; then
+    echo "$HOME/Library/pnpm/store/v10"
+    exit 0
+fi
+if [[ "${1:-}" == "store" && "${2:-}" == "prune" ]]; then
+    echo "PRUNE_V10_OLD"
+    exit 0
+fi
+exit 2
+SCRIPT
+    chmod +x "$pms_old/pnpm"
+
+    cat > "$pms_new/pnpm" <<'SCRIPT'
+#!/bin/bash
+if [[ "${1:-}" == "store" && "${2:-}" == "path" ]]; then
+    echo "$HOME/Library/pnpm/store/v10"
+    exit 0
+fi
+if [[ "${1:-}" == "store" && "${2:-}" == "prune" ]]; then
+    echo "PRUNE_V10_NEW"
+    exit 0
+fi
+exit 2
+SCRIPT
+    chmod +x "$pms_new/pnpm"
+
+    # Simulate an unusable binary (e.g. EPERM on store path) in PNPM_HOME.
+    cat > "$pms_bad/pnpm" <<'SCRIPT'
+#!/bin/bash
+exit 1
+SCRIPT
+    chmod +x "$pms_bad/pnpm"
+
+    run env HOME="$HOME" PNPM_HOME="$HOME/custom-pnpm-home" PATH="$HOME/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+run_with_timeout() { shift; "$@"; }
+pgrep() { return 1; }
+is_path_whitelisted() { return 1; }
+export -f pgrep
+clean_tool_cache() {
+    local description="$1"
+    local cache_path="$2"
+    shift 2
+    echo "CACHE:$description|$cache_path"
+    "$@"
+}
+clean_pnpm_stores
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"PRUNE_V11"* ]] || return 1
+    [[ "$output" == *"PRUNE_V10_NEW"* ]] || return 1
+    [[ "$output" != *"PRUNE_V10_OLD"* ]] || return 1
+}
+
 @test "clean_pnpm_stores finds a standalone pnpm that PATH does not carry" {
     # The standalone installer puts pnpm in ~/Library/pnpm and only the
     # user's shell profile adds it to PATH, so a scheduled or agent run of
@@ -3222,8 +3308,11 @@ EOF
     # the live cache (issue #1378). Scope stays redundant download copies only.
     mkdir -p \
         "$HOME/.local/share/mise/cargo/registry/cache" \
+        "$HOME/.local/share/mise/cargo/registry/index" \
         "$HOME/.local/share/mise/cargo/registry/src" \
-        "$HOME/.local/share/mise/cargo/git"
+        "$HOME/.local/share/mise/cargo/git" \
+        "$HOME/.local/share/mise/rustup/toolchains" \
+        "$HOME/.local/share/mise/rustup/downloads"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
         CARGO_HOME="$HOME/.local/share/mise/cargo" \
@@ -3235,6 +3324,7 @@ source "$PROJECT_ROOT/lib/clean/dev.sh"
 safe_clean() { echo "$2|$1"; }
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
 clean_dev_rust
 EOF
 
@@ -3253,7 +3343,7 @@ EOF
 @test "clean_dev_rust rejects a registry cache root that escapes CARGO_HOME" {
     cargo_home="$HOME/custom-cargo"
     outside_root="$HOME/outside-registry-cache"
-    mkdir -p "$cargo_home/registry" "$outside_root/crate-data"
+    mkdir -p "$cargo_home/registry/index" "$outside_root/crate-data"
     ln -s "$outside_root" "$cargo_home/registry/cache"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" CARGO_HOME="$cargo_home" \
@@ -3263,6 +3353,7 @@ source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
 safe_clean() { printf 'DELETE=%s|%s\n' "$2" "$1"; }
 note_activity() { :; }
 clean_dev_rust
@@ -3278,7 +3369,8 @@ EOF
     mkdir -p \
         "$HOME/.cargo/registry/cache" \
         "$HOME/.cargo/registry/src" \
-        "$HOME/.cargo/git"
+        "$HOME/.cargo/git" \
+        "$HOME/.rustup/downloads"
 
     run env -u CARGO_HOME -u RUSTUP_HOME \
         HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
@@ -3290,6 +3382,7 @@ source "$PROJECT_ROOT/lib/clean/dev.sh"
 safe_clean() { echo "$2|$1"; }
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
 clean_dev_rust
 EOF
 
@@ -3305,12 +3398,14 @@ EOF
 }
 
 @test "clean_dev_rust skips dependency caches while cargo is active" {
+    mkdir -p "$HOME/.rustup/downloads"
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 0; }
+rustup_process_state() { return 1; }
 mole_defer_cleanup_family() { printf 'DEFER=%s\n' "$1"; }
 safe_clean() { printf 'DELETE=%s|%s\n' "$2" "$1"; }
 clean_dev_rust
@@ -3325,12 +3420,14 @@ EOF
 }
 
 @test "clean_dev_rust fails closed when process state is unknown" {
+    mkdir -p "$HOME/.rustup/downloads"
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 2; }
+rustup_process_state() { return 1; }
 safe_clean() { printf 'DELETE=%s|%s\n' "$2" "$1"; }
 note_activity() { :; }
 clean_dev_rust
@@ -3482,10 +3579,142 @@ expect "$HOME/.local/share/mise/cargo" "$HOME/.local/share/mise/cargo"
 expect "relative/cargo" "$HOME/.cargo"
 expect "$HOME/../evil" "$HOME/.cargo"
 expect "/tmp/foo/../bar" "$HOME/.cargo"
+expect "$HOME" "$HOME/.cargo"
+expect "$HOME/Downloads" "$HOME/.cargo"
+expect "$HOME/Documents" "$HOME/.cargo"
+expect "/" "$HOME/.cargo"
+expect "/tmp" "$HOME/.cargo"
 exit $fail
 EOF
 
     [ "$status" -eq 0 ]
+}
+
+@test "clean_dev_rust rejects HOME, unmarked custom homes, and active rustup downloads" {
+    mkdir -p "$HOME/Downloads" "$HOME/unmarked-rustup/downloads" "$HOME/unmarked-cargo/registry/cache"
+    printf 'keep\n' > "$HOME/Downloads/important.zip"
+    printf 'keep\n' > "$HOME/unmarked-rustup/downloads/archive.tar"
+    printf 'keep\n' > "$HOME/unmarked-cargo/registry/cache/crate.crate"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        RUSTUP_HOME="$HOME" \
+        CARGO_HOME="$HOME/unmarked-cargo" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
+clean_dev_rust
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -f "$HOME/Downloads/important.zip" ]
+    [ -f "$HOME/unmarked-cargo/registry/cache/crate.crate" ]
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        RUSTUP_HOME="$HOME/unmarked-rustup" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
+clean_dev_rust
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -f "$HOME/unmarked-rustup/downloads/archive.tar" ]
+
+    mkdir -p "$HOME/.rustup/downloads"
+    printf 'busy\n' > "$HOME/.rustup/downloads/toolchain.tar"
+    run env -u CARGO_HOME -u RUSTUP_HOME HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+rust_build_process_state() { return 1; }
+rustup_process_state() { return 0; }
+mole_defer_cleanup_family() { printf 'DEFER=%s\n' "$1"; }
+clean_dev_rust
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER=Rustup"* ]] || return 1
+    [ -f "$HOME/.rustup/downloads/toolchain.tar" ]
+}
+
+@test "clean_dev_typescript guards both macOS and XDG TypeScript caches while editors run" {
+    mkdir -p "$HOME/Library/Caches/typescript/5.8" "$HOME/.cache/typescript/5.8"
+    printf 'a\n' > "$HOME/Library/Caches/typescript/5.8/types.json"
+    printf 'b\n' > "$HOME/.cache/typescript/5.8/types.json"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+typescript_cache_process_state() { return 0; }
+mole_defer_cleanup_family() { printf 'DEFER=%s\n' "$1"; }
+clean_dev_typescript
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER=TypeScript"* ]] || return 1
+    [ -f "$HOME/Library/Caches/typescript/5.8/types.json" ]
+    [ -f "$HOME/.cache/typescript/5.8/types.json" ]
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+typescript_cache_process_state() { return 1; }
+clean_dev_typescript
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ ! -e "$HOME/Library/Caches/typescript/5.8" ]
+    [ ! -e "$HOME/.cache/typescript/5.8" ]
+}
+
+@test "_mole_lsof_stderr_has_error ignores unreachable mount warnings but catches opendir failures" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+f=$(mktemp "$HOME/lsof-err.XXXXXX")
+cat > "$f" << 'ERR'
+lsof: WARNING: can't stat() smbfs file system /Volumes/NAS
+      Output information may be incomplete.
+ERR
+! _mole_lsof_stderr_has_error "$f" || { echo "false positive on mount warning"; exit 1; }
+printf "lsof: WARNING: can't opendir(/private/tmp/locked): Permission denied\n" >> "$f"
+_mole_lsof_stderr_has_error "$f" || { echo "missed real opendir error"; exit 1; }
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
 @test "clean_developer_tools runs key stages" {
@@ -3493,8 +3722,10 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 stop_section_spinner() { :; }
-# Signals real processes when not stubbed; tests/clean_automation_browsers.bats owns it.
+# Both read the host process list and may report or signal real processes;
+# tests/clean_automation_browsers.bats and tests/clean_orphan_dev_servers.bats own them.
 clean_dev_automation_browsers() { :; }
+clean_dev_orphan_servers() { :; }
 clean_sqlite_temp_files() { :; }
 clean_dev_npm() { echo "npm"; }
 clean_homebrew() { echo "brew"; }
@@ -4518,6 +4749,82 @@ EOF
     [[ "$output" != *"ROW NuGet plugins cache"* && "$output" != *"SAFE Bazel cache"* ]] || { echo "$output"; return 1; }
 }
 
+@test "clean_arduino_staging_cache clears downloaded archives only while Arduino is not running (#2259)" {
+    run env HOME="$BATS_TEST_TMPDIR/arduino-home" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+load_mole_whitelist "$HOME"
+DRY_RUN=false
+export DRY_RUN
+mole_pgrep_any() { echo "PROBE $*"; return 1; }
+arduino_process_state || true
+arduino="$HOME/Library/Arduino15"
+staging="$arduino/staging"
+seed() {
+    mkdir -p "$staging/packages" "$staging/libraries" \
+        "$arduino/packages/esp32/hardware/esp32/3.0.0" \
+        "$HOME/Documents/Arduino/Blink"
+    printf 'pkg' > "$staging/packages/esp32-3.0.0.tar.gz"
+    printf 'lib' > "$staging/libraries/WiFi-1.2.7.zip"
+    printf 'idx' > "$arduino/package_index.json"
+    printf 'core' > "$arduino/packages/esp32/hardware/esp32/3.0.0/boards.txt"
+    printf 'sketch' > "$HOME/Documents/Arduino/Blink/Blink.ino"
+}
+report() {
+    local p
+    for p in "$staging/packages/esp32-3.0.0.tar.gz" "$staging/libraries/WiFi-1.2.7.zip" \
+        "$staging/packages" "$staging/libraries" \
+        "$arduino/package_index.json" \
+        "$arduino/packages/esp32/hardware/esp32/3.0.0/boards.txt" \
+        "$HOME/Documents/Arduino/Blink/Blink.ino"; do
+        if [[ -e "$p" ]]; then printf ' kept'; else printf ' gone'; fi
+    done
+}
+arduino_process_state() { return "$OWNER_STATE"; }
+for OWNER_STATE in 0 1 2; do
+    seed
+    out=$(clean_arduino_staging_cache 2>&1) || { echo "RC:$OWNER_STATE:$?"; exit 1; }
+    unknown=$(printf '%s\n' "$out" | grep -c 'stopped (process state unknown)' || true)
+    echo "STATE=$OWNER_STATE$(report) UNKNOWN=$unknown"
+done
+# Linked staging, Arduino15, or packages/libraries folders are never followed.
+seed
+mv "$staging" "$HOME/elsewhere-staging"
+ln -s "$HOME/elsewhere-staging" "$staging"
+OWNER_STATE=1
+clean_arduino_staging_cache > /dev/null 2>&1 || { echo "RC:linked-staging:$?"; exit 1; }
+staging="$HOME/elsewhere-staging"
+echo "LINKED_STAGING$(report)"
+rm "$HOME/Library/Arduino15/staging"
+mv "$HOME/elsewhere-staging" "$HOME/Library/Arduino15/staging"
+staging="$HOME/Library/Arduino15/staging"
+seed
+mkdir -p "$HOME/elsewhere-sub"
+for sub in packages libraries; do
+    mv "$staging/$sub" "$HOME/elsewhere-sub/$sub"
+    ln -s "$HOME/elsewhere-sub/$sub" "$staging/$sub"
+done
+clean_arduino_staging_cache > /dev/null 2>&1 || { echo "RC:linked-sub:$?"; exit 1; }
+for sub in packages libraries; do
+    [[ -L "$staging/$sub" ]] || { echo "UNLINKED:$sub"; exit 1; }
+done
+staging="$HOME/elsewhere-sub"
+echo "LINKED_SUB$(report)"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"PROBE -x Arduino IDE -x Arduino -x arduino-cli -f /Arduino( IDE)?[.]app/"* ]] || { echo "$output"; return 1; }
+    # Order: pkg archive, lib archive, staging/packages dir, staging/libraries dir,
+    # package_index.json, installed core, user sketch.
+    [[ "$output" == *"STATE=0 kept kept kept kept kept kept kept UNKNOWN=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"STATE=1 gone gone kept kept kept kept kept UNKNOWN=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"STATE=2 kept kept kept kept kept kept kept UNKNOWN=1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED_STAGING kept kept kept kept kept kept kept"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED_SUB kept kept kept kept kept kept kept"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_project_caches cleans flutter .dart_tool and build directories" {
     mkdir -p "$HOME/Code/flutter_app/.dart_tool" "$HOME/Code/flutter_app/build"
     touch "$HOME/Code/flutter_app/.dart_tool/cache.bin"
@@ -4530,22 +4837,24 @@ source "$PROJECT_ROOT/lib/clean/caches.sh"
 start_inline_spinner() { :; }
 stop_inline_spinner() { :; }
 create_temp_file() { mktemp; }
-safe_clean() { echo "$2|$1"; }
-safe_clean_guarded() { shift; safe_clean "$@"; }
+safe_clean() { :; }
+safe_clean_guarded() { shift; printf '%s|' "$@"; }
 DRY_RUN=false
 clean_project_caches
 EOF
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Flutter build cache (.dart_tool)"* ]] || return 1
-    [[ "$output" == *"Flutter build cache (build/)"* ]]
+    [[ "$output" == *"$HOME/Code/flutter_app/.dart_tool|$HOME/Code/flutter_app/build|Flutter build cache · flutter_app|"* ]] || { echo "$output"; return 1; }
 }
 
 @test "project cache processing stops after a Python size timeout" {
-    local python_root="$HOME/Code/A"
-    local next_root="$HOME/Code/B"
-    mkdir -p "$python_root/__pycache__" "$next_root/.next/cache"
-    touch "$python_root/__pycache__/module.pyc" "$next_root/.next/cache/output"
+    local project
+    for project in B C; do
+        mkdir -p "$HOME/Code/$project/__pycache__"
+        touch "$HOME/Code/$project/__pycache__/module.pyc"
+    done
+    mkdir -p "$HOME/Code/A/.next/cache"
+    touch "$HOME/Code/A/.next/cache/output"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
         MOLE_CURRENT_COMMAND=clean MOLE_CLEAN_CANCEL_STATUS=0 \
@@ -4554,10 +4863,16 @@ set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/caches.sh"
 matches_file=$(mktemp)
-printf '%s\t%s\n' "$HOME/Code/A" "$HOME/Code/A/__pycache__" > "$matches_file"
-printf '%s\t%s\n' "$HOME/Code/B" "$HOME/Code/B/.next" >> "$matches_file"
-get_path_size_kb() { return 124; }
-safe_clean() { echo "UNEXPECTED_CONTINUATION:$2|$1"; }
+printf '%s\t%s\n' "$HOME/Code/A" "$HOME/Code/A/.next" > "$matches_file"
+for project in B C; do
+    printf '%s\t%s\n' "$HOME/Code/$project" "$HOME/Code/$project/__pycache__" >> "$matches_file"
+done
+get_path_size_kb() {
+    [[ "$1" != "$HOME/Code/B/"* ]] || return 124
+    echo 1
+}
+safe_clean() { :; }
+safe_clean_guarded() { echo "CLEANED:$2"; }
 safe_remove() { echo "UNEXPECTED_DELETE:$1"; }
 
 set +e
@@ -4571,7 +4886,8 @@ EOF
 
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"RC=124 CANCEL=124"* ]] || return 1
-    [[ "$output" != *"UNEXPECTED_CONTINUATION"* ]] || return 1
+    # The Next.js cache found before it is already cleaned (#2506).
+    [[ "$output" == *"CLEANED:$HOME/Code/A/.next/cache/output"* ]] || return 1
     [[ "$output" != *"UNEXPECTED_DELETE"* ]]
 }
 
@@ -5638,6 +5954,8 @@ else
     clean_dev_go() { :; }
 fi
 clean_dev_rust() { echo later-section >> "$HOME/trace"; return 143; }
+clean_dev_automation_browsers() { echo later-section >> "$HOME/trace"; }
+clean_dev_orphan_servers() { echo later-section >> "$HOME/trace"; }
 rc=0
 clean_developer_tools || rc=$?
 printf 'RC=%s CANCEL=%s\n' "$rc" "${MOLE_CLEAN_CANCEL_STATUS:-0}"
@@ -5851,8 +6169,8 @@ EOF
     grep -qx 'BUN:--version' "$trace"
 }
 
-@test "clean_dev_python checks pip3 version under the quick-detect timeout" {
-    local trace="$HOME/pip3-version.trace"
+@test "clean_dev_python checks pip3 cache dir once under the quick-detect timeout" {
+    local trace="$HOME/pip3-cache-dir.trace"
     : > "$trace"
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TRACE="$trace" MOLE_TIMEOUT_QUICK_DETECT_SEC=15 \
         /bin/bash --noprofile --norc <<'EOF'
@@ -5860,15 +6178,16 @@ set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 DRY_RUN=false
-clean_tool_cache() { :; }
+clean_tool_cache() { printf 'CLEAN:%s:%s\n' "$1" "$2" >> "$TRACE"; }
 safe_clean() { :; }
 clean_uv_cache() { return 0; }
 clean_pyinstaller_bincache() { return 0; }
 clean_conda_metadata_caches() { return 0; }
 run_with_timeout() { printf 'TIMEOUT:%s:%s\n' "$1" "${*:2}" >> "$TRACE"; shift; "$@"; }
 pip3() {
-    if [[ "$1" == "--version" ]]; then
-        printf 'PIP3:%s\n' "$*" >> "$TRACE"
+    printf 'PIP3:%s\n' "$*" >> "$TRACE"
+    if [[ "$*" == "cache dir" ]]; then
+        printf '%s/pip-cache\n' "$HOME"
         return 0
     fi
     return 1
@@ -5877,8 +6196,41 @@ export -f pip3
 clean_dev_python
 EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-    grep -qx 'TIMEOUT:15:pip3 --version' "$trace" || { cat "$trace"; return 1; }
-    grep -qx 'PIP3:--version' "$trace"
+    grep -qx 'TIMEOUT:15:pip3 cache dir' "$trace" || { cat "$trace"; return 1; }
+    grep -qx 'PIP3:cache dir' "$trace" || { cat "$trace"; return 1; }
+    ! grep -q 'PIP3:--version' "$trace" || { cat "$trace"; return 1; }
+    grep -qx "CLEAN:pip cache:$HOME/pip-cache" "$trace"
+}
+
+@test "clean_conda_metadata_caches probes conda info --json once without --version" {
+    local trace="$HOME/conda-single-spawn.trace"
+    : > "$trace"
+    mkdir -p "$HOME/conda-pkgs"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TRACE="$trace" MOLE_TIMEOUT_QUICK_DETECT_SEC=15 \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+WHITELIST_PATTERNS=()
+clean_tool_cache() { printf 'CLEAN:%s:%s\n' "$1" "$2" >> "$TRACE"; }
+run_with_timeout() { printf 'TIMEOUT:%s:%s\n' "$1" "${*:2}" >> "$TRACE"; shift; "$@"; }
+conda() {
+    printf 'CONDA:%s\n' "$*" >> "$TRACE"
+    if [[ "$*" == "info --json" ]]; then
+        printf '{"pkgs_dirs":["%s/conda-pkgs"]}\n' "$HOME"
+        return 0
+    fi
+    return 1
+}
+export -f conda
+clean_conda_metadata_caches
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qx 'TIMEOUT:15:conda info --json' "$trace" || { cat "$trace"; return 1; }
+    grep -qx 'CONDA:info --json' "$trace" || { cat "$trace"; return 1; }
+    ! grep -q 'CONDA:--version' "$trace" || { cat "$trace"; return 1; }
+    grep -qx "CLEAN:conda index/tarball/log caches:$HOME/conda-pkgs" "$trace"
 }
 
 
@@ -6561,3 +6913,105 @@ EOF
     [[ "$output" == *"nuget=2 mcp=2"* ]] || { echo "$output"; return 1; }
 }
 
+
+@test "rustup_process_state treats rustup-init and toolchain-installing proxies as downloads writers" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+RUNNING=""
+pgrep() { [[ "$1" == "-x" && -n "$RUNNING" && "$RUNNING" =~ ^($2)$ ]]; }
+for name in rustup rustup-init cargo rustc; do
+    RUNNING="$name"
+    state=0; rustup_process_state || state=$?
+    [[ $state -eq 0 ]] || { echo "$name not seen as active: $state"; exit 1; }
+done
+RUNNING="rust-analyzer"
+state=0; rustup_process_state || state=$?
+[[ $state -eq 1 ]] || { echo "unrelated process blocked downloads: $state"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "clean_pnpm_stores resolves store path directly without a separate --version fork" {
+    local test_home="$HOME/pnpm-direct-home"
+    rm -rf "$test_home"
+    mkdir -p "$test_home/bin" "$test_home/store"
+    cat > "$test_home/bin/pnpm" <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/pnpm.log"
+if [[ "${1:-} ${2:-}" == "store path" ]]; then
+    if [[ -n "${PNPM_TEST_RC:-}" ]]; then
+        exit "$PNPM_TEST_RC"
+    fi
+    printf '%s\n' "$HOME/store"
+    exit 0
+fi
+exit 0
+SCRIPT
+    chmod +x "$test_home/bin/pnpm"
+
+    run env HOME="$test_home" PATH="$test_home/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+pnpm_process_blocks_prune() { return 1; }
+list_installed_pnpm_binaries() { printf '%s\n' "$HOME/bin/pnpm"; }
+is_safe_pnpm_store_path() { [[ "$1" == "$HOME/store" ]]; }
+clean_tool_cache() { printf 'CLEANED=%s|%s\n' "$1" "$2"; }
+
+clean_pnpm_stores
+echo "---"
+PNPM_TEST_RC=1 clean_pnpm_stores
+echo "---"
+sig_rc=0
+PNPM_TEST_RC=130 clean_pnpm_stores || sig_rc=$?
+printf 'SIG_RC=%d\n' "$sig_rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local log_calls=""
+    log_calls=$(cat "$test_home/pnpm.log")
+    [[ "$log_calls" != *"--version"* ]] || { echo "$log_calls"; return 1; }
+    [[ "$output" == *"CLEANED=pnpm cache|$test_home/store"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIG_RC=130"* ]] || { echo "$output"; return 1; }
+}
+
+@test "mole_docker_endpoint_is_local reads the current context on every call" {
+    local test_home="$HOME/docker-context-home"
+    rm -rf "$test_home"
+    mkdir -p "$test_home/bin"
+    cat > "$test_home/bin/docker" <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/docker_endpoint.calls"
+# The selected context lives in docker config, as after docker context use.
+read -r context < "$HOME/docker_context"
+case "$context" in
+    local) echo "unix:///var/run/docker.sock"; exit 0 ;;
+    remote) echo "tcp://10.0.0.5:2376"; exit 0 ;;
+    fail) exit 1 ;;
+    interrupted) exit 130 ;;
+esac
+SCRIPT
+    chmod +x "$test_home/bin/docker"
+
+    run env HOME="$test_home" PATH="$test_home/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+: > "$HOME/docker_endpoint.calls"
+# Same environment throughout: only the selected context changes between calls.
+for context in local remote local fail interrupted; do
+    echo "$context" > "$HOME/docker_context"
+    rc=0
+    mole_docker_endpoint_is_local || rc=$?
+    printf '%s=%s ' "$context" "$rc"
+done
+calls=$(wc -l < "$HOME/docker_endpoint.calls")
+printf '\nCALLS=%s\n' "${calls// /}"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"local=0 remote=1 local=0 fail=2 interrupted=130 "* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CALLS=5"* ]] || { echo "$output"; return 1; }
+}

@@ -2089,3 +2089,73 @@ rm -rf "$root/1111" "$root/2222"
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
+
+@test "Finder alias probe lists an alias pointing into the outgoing bundle and marks it disposable" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+source "$PROJECT_ROOT/lib/uninstall/review.sh"
+
+sys_apps="$HOME/TestApps"
+mkdir -p "$sys_apps/DoubaoWork.app/Contents/Helpers/DoubaoBrowser.app" "$sys_apps/OtherApp.app"
+alias_in="$sys_apps/DoubaoBrowserAlias.app"
+alias_out="$sys_apps/OtherAlias.app"
+alias_self="$sys_apps/SelfAlias.app"
+
+/usr/bin/osascript -l JavaScript - "$sys_apps/DoubaoWork.app/Contents/Helpers/DoubaoBrowser.app" "$alias_in" "$sys_apps/OtherApp.app" "$alias_out" "$sys_apps/DoubaoWork.app" "$alias_self" << 'JXA'
+ObjC.import("Foundation");
+function run(argv) {
+    function makeAlias(target, dest) {
+        var data = $.NSURL.fileURLWithPath(target).bookmarkDataWithOptionsIncludingResourceValuesForKeysRelativeToURLError(1024, $(), $(), $());
+        $.NSURL.writeBookmarkDataToURLOptionsError(data, $.NSURL.fileURLWithPath(dest), 0, $());
+    }
+    makeAlias(argv[0], argv[1]);
+    makeAlias(argv[2], argv[3]);
+    makeAlias(argv[4], argv[5]);
+}
+JXA
+
+export MOLE_UNINSTALL_SYSTEM_APPS_DIR="$sys_apps"
+found=$(_mole_find_app_finder_aliases "$sys_apps/DoubaoWork.app")
+[[ "$found" == "$alias_in" ]] || { echo "unexpected aliases: $found"; exit 1; }
+_uninstall_disposable_leftover "$alias_in" || { echo "alias not classified disposable"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "find_app_files takes an alias into the bundle and keeps aliases resolved or stored outside it" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+
+sys_apps="$HOME/TestApps"
+app="$sys_apps/DoubaoWork.app"
+mkdir -p "$app/Contents/Helpers/DoubaoBrowser.app" "$app/Contents/Helpers/Moved.app" "$HOME/Outside"
+ln -s "$app/Contents/Helpers/DoubaoBrowser.app" "$HOME/Outside/link.app"
+alias_in="$sys_apps/DoubaoBrowserAlias.app"
+alias_moved="$sys_apps/MovedAlias.app"
+alias_link="$sys_apps/LinkAlias.app"
+
+/usr/bin/osascript -l JavaScript - "$app/Contents/Helpers/DoubaoBrowser.app" "$alias_in" \
+    "$app/Contents/Helpers/Moved.app" "$alias_moved" "$HOME/Outside/link.app" "$alias_link" << 'JXA'
+ObjC.import("Foundation");
+function run(argv) {
+    for (var i = 0; i < argv.length; i += 2) {
+        var data = $.NSURL.fileURLWithPath(argv[i]).bookmarkDataWithOptionsIncludingResourceValuesForKeysRelativeToURLError(1024, $(), $(), $());
+        $.NSURL.writeBookmarkDataToURLOptionsError(data, $.NSURL.fileURLWithPath(argv[i + 1]), 0, $());
+    }
+}
+JXA
+# The app's helper moved out of the bundle and still exists: its alias stays.
+mv "$app/Contents/Helpers/Moved.app" "$HOME/Outside/Moved.app"
+
+export MOLE_UNINSTALL_SYSTEM_APPS_DIR="$sys_apps"
+found=$(find_app_files com.example.doubaowork DoubaoWork "$app")
+[[ "$found" == *"$alias_in"* ]] || { echo "alias into the bundle missing: $found"; exit 1; }
+[[ "$found" != *"$alias_moved"* ]] || { echo "alias whose target moved out was taken: $found"; exit 1; }
+[[ "$found" != *"$alias_link"* ]] || { echo "alias stored outside the bundle was resolved: $found"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}

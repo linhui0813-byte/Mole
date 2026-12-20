@@ -11,7 +11,10 @@ open "desktop/build/Mole Dashboard.app"
 ```
 
 Requires Xcode command-line tools, Python 3, and the Go version specified by
-the repository. Build output is ignored by Git. The app is signed locally
+the repository. If the macOS 27.2 Command Line Tools lack `SwiftUIMacros`,
+use an installed 26.5 SDK for the build only:
+`SDKROOT="$(xcrun --sdk macosx26.5 --show-sdk-path)" ./desktop/build.sh`.
+Build output is ignored by Git. The app is signed locally
 with an ad hoc signature; it is not notarized for public distribution.
 
 The dashboard shows live CPU, memory, disk, network and process readings,
@@ -394,7 +397,8 @@ desktop/build/model-contract desktop/build/live-snapshot.json
 ```
 
 The smoke check collects three real snapshots within 35 seconds, checks the
-complete process table, saves a local ignored fixture, then stops its helper.
+complete process table and its command names, saves a local ignored fixture,
+then stops its helper.
 The Swift check decodes that real fixture and verifies unavailable readings
 stay distinct from zero. Native UI search, sorting, inspection, and pause/resume
 were verified on macOS 27.0.1, Apple M5. Menu bar verification covers closing and
@@ -413,9 +417,9 @@ it does not clean existing user files.
 
 Analyze checks exercise a fresh scan despite a saved stale-sized measurement,
 cache preservation and non-creation, Unicode and quoted paths, symbolic links,
-cancellation, inaccessible/missing roots, and a deadline that cancels a folded
-`du` probe. Swift contracts cover partial/unavailable presentation, proportional
-map area and grouping, request/result binding, invalid responses, cancellation,
+cancellation, inaccessible/missing roots, and a deadline that cancels the native
+folded-directory walker. Swift contracts cover partial/unavailable presentation,
+proportional map area and grouping, request/result binding, invalid responses, cancellation,
 and a new scan after stopping. The packaged-helper smoke test uses disposable
 files and checks source preservation.
 

@@ -43,6 +43,7 @@ try:
             assert len(rows) > len(frame["top_processes"]), "full process sample missing"
             assert len({p["pid"] for p in rows}) == len(rows)
             assert all(p["pid"] > 0 and p["cpu"] >= 0 for p in rows)
+            assert all(p["command"].strip() for p in rows), "unnamed process in full table"
             assert frame["process_stale"] is False
             assert frames[-1]["collected_at"] > frames[0]["collected_at"]
             assert frame["hardware"]["cpu_model"]

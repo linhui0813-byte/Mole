@@ -629,6 +629,123 @@ EOF
     rm -rf "$test_home"
 }
 
+@test "clean_user_essentials keeps Cua Driver's daemon socket folder" {
+    # Cua Driver's daemon listens on cua-driver.sock in this folder, and its
+    # clients find it by that path. Bind a real Unix socket there and drive
+    # the real safe_clean_guarded path so should_protect_path decides the batch.
+    local test_home="$HOME/cua-driver-home"
+    local caches="$test_home/Library/Caches"
+    local driver_dir="$caches/cua-driver"
+    local driver_sock="$driver_dir/cua-driver.sock"
+    mkdir -p "$driver_dir" "$caches/ordinary-app"
+    # Bind by relative name: the test HOME is longer than sun_path allows.
+    (cd "$driver_dir" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("cua-driver.sock")')
+    [ -S "$driver_sock" ]
+    printf '4242' > "$driver_dir/cua-driver.pid"
+    printf 'junk\n' > "$caches/ordinary-app/junk"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+clean_rc=0
+clean_user_essentials || clean_rc=$?
+printf 'CLEAN_RC=%s\n' "$clean_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # The ordinary cache is the positive control: the sweep really ran.
+    [ ! -e "$caches/ordinary-app" ] || { echo "$output"; return 1; }
+    [ -S "$driver_sock" ] || { echo "$output"; return 1; }
+    [ -f "$driver_dir/cua-driver.pid" ] || { echo "$output"; return 1; }
+    rm -rf "$test_home"
+}
+
+@test "clean_user_essentials keeps Zellij's resurrectable sessions and plugin permissions" {
+    # Zellij serializes every session under contract_version_1/session_info
+    # so an exited or crashed session can be resurrected, and keeps the
+    # permissions granted to plugins in permissions.kdl, both in its cache
+    # folder. Drive the real safe_clean_guarded path so should_protect_path
+    # decides the batch.
+    local test_home="$HOME/zellij-home"
+    local caches="$test_home/Library/Caches"
+    local zellij="$caches/org.Zellij-Contributors.Zellij"
+    local layout="$zellij/contract_version_1/session_info/k7x2/session-layout.kdl"
+    local permissions="$zellij/permissions.kdl"
+    mkdir -p "${layout%/*}" "$caches/ordinary-app"
+    printf 'layout {\n}\n' > "$layout"
+    printf 'zellij:link {\n}\n' > "$permissions"
+    printf 'junk\n' > "$caches/ordinary-app/junk"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+clean_rc=0
+clean_user_essentials || clean_rc=$?
+printf 'CLEAN_RC=%s\n' "$clean_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # The ordinary cache is the positive control: the sweep really ran.
+    [ ! -e "$caches/ordinary-app" ] || { echo "$output"; return 1; }
+    [ -f "$layout" ] || { echo "$output"; return 1; }
+    [ -f "$permissions" ] || { echo "$output"; return 1; }
+    rm -rf "$test_home"
+}
+
+@test "clean_user_essentials keeps Docker's Secrets Engine socket folder" {
+    # Docker Desktop's Secrets Engine listens on engine.sock in this folder,
+    # and its clients find it by that path. Bind a real Unix socket there
+    # and drive the real safe_clean_guarded path so should_protect_path
+    # decides the batch.
+    local test_home="$HOME/docker-secrets-home"
+    local caches="$test_home/Library/Caches"
+    local engine_dir="$caches/docker-secrets-engine"
+    local engine_sock="$engine_dir/engine.sock"
+    mkdir -p "$engine_dir" "$caches/ordinary-app"
+    # Bind by relative name: the test HOME is longer than sun_path allows.
+    (cd "$engine_dir" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("engine.sock")')
+    [ -S "$engine_sock" ]
+    printf 'junk\n' > "$caches/ordinary-app/junk"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+clean_rc=0
+clean_user_essentials || clean_rc=$?
+printf 'CLEAN_RC=%s\n' "$clean_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # The ordinary cache is the positive control: the sweep really ran.
+    [ ! -e "$caches/ordinary-app" ] || { echo "$output"; return 1; }
+    [ -S "$engine_sock" ] || { echo "$output"; return 1; }
+    rm -rf "$test_home"
+}
+
 @test "clean_user_essentials preserves nested and physical Deno roots" {
     local nested_home="$HOME/deno-nested-home"
     local linked_home="$HOME/deno-linked-home"
@@ -1281,6 +1398,116 @@ EOF
     [[ "$output" == *"Trash · would empty, 3 items"* ]]
 }
 
+@test "clean_trash previews and removes dangling symlinks without leaving them behind" {
+    local test_home="$HOME/trash-dangling-symlink-home"
+    rm -rf "$test_home" # SAFE: reset this test's temporary HOME fixture
+    mkdir -p "$test_home/.Trash" "$test_home/keep_dir"
+    printf 'keep\n' > "$test_home/keep_dir/keep.txt"
+    ln -s "$test_home/nonexistent/target" "$test_home/.Trash/dangling_link"
+    ln -s "$test_home/keep_dir" "$test_home/.Trash/live_link"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+eval "$(awk '/^register_dry_run_cleanup_target\(\)/,/^}/' "$PROJECT_ROOT/bin/clean.sh")"
+eval "$(awk '/^append_dry_run_cleanup_target\(\)/,/^}/' "$PROJECT_ROOT/bin/clean.sh")"
+eval "$(awk '/^record_dry_run_cleanup_target\(\)/,/^}/' "$PROJECT_ROOT/bin/clean.sh")"
+CLEAN_PREVIEW_LEDGER_FILE="$HOME/.ledger"
+: > "$CLEAN_PREVIEW_LEDGER_FILE"
+DRY_RUN=true
+stop_section_spinner() { :; }
+start_section_spinner() { :; }
+note_activity() { :; }
+is_path_whitelisted() { return 1; }
+clean_trash
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"Trash · would empty, 2 items"* ]] || {
+        echo "$output"
+        return 1
+    }
+    [[ -L "$test_home/.Trash/dangling_link" ]] || {
+        echo "dry-run removed dangling_link"
+        return 1
+    }
+    [[ -L "$test_home/.Trash/live_link" ]] || {
+        echo "dry-run removed live_link"
+        return 1
+    }
+    tr '\0' '\n' < "$test_home/.ledger" > "$test_home/.ledger.lines"
+    grep -Fxq "$test_home/.Trash/dangling_link" "$test_home/.ledger.lines" || {
+        echo "dry-run ledger missed dangling_link"
+        return 1
+    }
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+note_activity() { :; }
+is_path_whitelisted() { return 1; }
+debug_log() { :; }
+clean_trash
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"Trash · emptied, 2 items"* ]] || {
+        echo "$output"
+        return 1
+    }
+    [[ ! -L "$test_home/.Trash/dangling_link" && ! -e "$test_home/.Trash/dangling_link" ]] || {
+        echo "dangling_link remained on disk"
+        return 1
+    }
+    [[ ! -L "$test_home/.Trash/live_link" && ! -e "$test_home/.Trash/live_link" ]] || {
+        echo "live_link remained on disk"
+        return 1
+    }
+    [[ -f "$test_home/keep_dir/keep.txt" ]] || {
+        echo "live_link target was damaged"
+        return 1
+    }
+
+    # A second pass must see an empty Trash rather than repeating "emptied, 1 item".
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+note_activity() { :; }
+is_path_whitelisted() { return 1; }
+debug_log() { :; }
+clean_trash
+EOF
+
+    rm -rf "$test_home" # SAFE: test fixture HOME
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == "" ]] || {
+        echo "second pass unexpectedly reported: $output"
+        return 1
+    }
+}
+
 @test "clean_trash dry run stops when the final Trash validation times out" {
     rm -rf "$HOME/.Trash" # SAFE: reset this test's temporary HOME fixture before populating it
     mkdir -p "$HOME/.Trash"
@@ -1909,6 +2136,201 @@ EOF
     [[ "$output" == *"REMOVE=$support_home/Library/Application Support/Plain App/GPUCache/data"* ]] || { echo "$output"; return 1; }
 }
 
+@test "clean_application_support_logs keeps caches of a running Electron app that holds no SingletonLock" {
+    # An Electron app that never asks for the single-instance lock (MongoDB
+    # Compass) leaves no SingletonLock, but its helpers still run with
+    # --user-data-dir=<userData>. One perl process stands in for a helper;
+    # fd 3 is closed so a holder outliving the test cannot keep Bats waiting.
+    local support_home="$HOME/support-appsupport-lockless"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/Code Cache/js" "$support/Lockless App/GPUCache/data" \
+        "$support/Lockless/GPUCache/data" "$support/Idle App/GPUCache/data"
+    /usr/bin/perl -e 'sleep 30' -- --type=gpu-process \
+        "--user-data-dir=$support/Lockless App" --shared-files 3>&- &
+    local holder=$!
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+safe_remove() { printf 'REMOVE=%s\n' "$1" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+cat "$HOME/remove-calls"
+EOF
+    kill "$holder" 2> /dev/null || true
+    wait "$holder" 2> /dev/null || true
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"REMOVE=$support/Lockless App/"* ]] || { echo "$output"; return 1; }
+    # A folder whose name is a prefix of the running one is not held by it.
+    [[ "$output" == *"REMOVE=$support/Lockless/GPUCache/data"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"REMOVE=$support/Idle App/GPUCache/data"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_application_support_logs keeps a lockless app's caches when pgrep cannot answer" {
+    # pgrep exits 2 or more on an error; that is unknown, not "no owner".
+    local support_home="$HOME/support-appsupport-pgrep-error"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/GPUCache/data" "$support/Plain Folder/Crashpad/completed"
+    touch "$support/Plain Folder/Crashpad/completed/report.dmp"
+    mole_test_fake_command pgrep "exit 3"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+safe_remove() { printf 'REMOVE=%s\n' "$1" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+cat "$HOME/remove-calls"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"REMOVE=$support/Lockless App/"* ]] || { echo "$output"; return 1; }
+    # A folder with no Code Cache or GPUCache is not asked, so it still goes.
+    [[ "$output" == *"REMOVE=$support/Plain Folder/Crashpad/completed/report.dmp"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_application_support_logs keeps a lockless app that starts after the scan" {
+    # The first probe finds no owner; the app is up by the check before its
+    # first cache folder, which must see it because nothing is cached.
+    local support_home="$HOME/support-appsupport-late-start"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/Code Cache/js" "$support/Lockless App/GPUCache/data" \
+        "$support/Plain Folder/Crashpad/completed"
+    touch "$support/Plain Folder/Crashpad/completed/report.dmp"
+    local calls="$BATS_TEST_TMPDIR/pgrep.calls"
+    mole_test_fake_command pgrep "echo call >> '$calls'
+[[ \$(wc -l < '$calls') -gt 1 ]] && exit 0
+exit 1"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+safe_remove() { printf 'REMOVE=%s\n' "$1" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+cat "$HOME/remove-calls"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(wc -l < "$calls")" -ge 2 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"REMOVE=$support/Lockless App/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"REMOVE=$support/Plain Folder/Crashpad/completed/report.dmp"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_application_support_logs stops the run when the owner probe is interrupted" {
+    # An interrupted pgrep keeps its folder and records the cancellation, so
+    # the next deletion sink refuses instead of cleaning on.
+    local support_home="$HOME/support-appsupport-pgrep-signal"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/GPUCache/data" "$support/Plain Folder/Crashpad/completed"
+    touch "$support/Lockless App/GPUCache/data/blob" "$support/Plain Folder/Crashpad/completed/report.dmp"
+    mole_test_fake_command pgrep "exit 130"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        MOLE_CURRENT_COMMAND=clean MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs || true
+printf 'CANCEL=%s\n' "${MOLE_CLEAN_CANCEL_STATUS:-0}"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"CANCEL=130"* ]] || { echo "$output"; return 1; }
+    [ -f "$support/Lockless App/GPUCache/data/blob" ] || { echo "$output"; return 1; }
+    [ -f "$support/Plain Folder/Crashpad/completed/report.dmp" ] || { echo "$output"; return 1; }
+}
+
+@test "clean_application_support_logs preserves safe_remove fallback sizing when item or bulk size is unknown" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { return 1; }
+safe_remove() { printf 'REMOVE=%s SILENT=%s ARG3=%s\n' "$1" "$2" "${3-<unset>}" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+
+item_file="$HOME/Library/Application Support/TestUnknownApp/Code Cache/single.bin"
+bulk_dir="$HOME/Library/Application Support/TestUnknownBulkApp/Crashpad/completed"
+group_item="$HOME/Library/Group Containers/group.com.apple.contentdelivery/Logs/small.log"
+group_bulk="$HOME/Library/Group Containers/group.com.apple.contentdelivery/Library/Logs"
+mkdir -p "${item_file%/*}" "$bulk_dir" "${group_item%/*}" "$group_bulk"
+printf 'x\n' > "$item_file"
+printf 'y\n' > "$group_item"
+for i in $(seq 1 101); do
+    touch "$bulk_dir/f-$i.dmp"
+    touch "$group_bulk/g-$i.log"
+done
+
+clean_application_support_logs
+cat "$HOME/remove-calls"
+command rm -rf "$HOME/Library/Application Support/TestUnknownApp" \
+    "$HOME/Library/Application Support/TestUnknownBulkApp" \
+    "$HOME/Library/Group Containers/group.com.apple.contentdelivery" \
+    "$HOME/remove-calls"
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Application Support/TestUnknownApp/Code Cache/single.bin SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Application Support/TestUnknownBulkApp/Crashpad/completed SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Group Containers/group.com.apple.contentdelivery/Logs/small.log SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Group Containers/group.com.apple.contentdelivery/Library/Logs SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" != *"ARG3=unknown"* ]] || return 1
+}
+
 @test "clean_application_support_logs uses bulk clean for large Application Support directories" {
     local support_home="$HOME/support-appsupport-bulk"
     run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=true /bin/bash --noprofile --norc << 'EOF'
@@ -2305,6 +2727,78 @@ EOF
     [[ "$output" == *"SCOPED=UTM sandbox cache"* ]] || return 1
     [[ "$output" != *"MISSING="* ]] || return 1
     [[ "$output" != *"RESET="* ]] || return 1
+}
+
+@test "process_container_cache skips an empty Caches folder without listing it" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+_container_cache_list_entries() { echo "LISTED:$1"; _MOLE_CONTAINER_CACHE_ENTRIES=(); }
+
+empty="$HOME/Library/Containers/com.example.Empty"
+hidden="$HOME/Library/Containers/com.example.Hidden"
+mkdir -p "$empty/Data/Library/Caches" "$hidden/Data/Library/Caches"
+touch "$hidden/Data/Library/Caches/.state"
+total_size=0
+total_size_partial=false
+cleaned_count=0
+found_any=false
+precise_size_limit=64
+precise_size_used=0
+process_container_cache "$empty"
+process_container_cache "$hidden"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"LISTED:$HOME/Library/Containers/com.example.Empty/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LISTED:$HOME/Library/Containers/com.example.Hidden/Data/Library/Caches"* ]] || { echo "$output"; return 1; }
+}
+
+@test "process_container_cache skips an unreadable Caches folder without listing or counting it" {
+    [[ "$(id -u)" != "0" ]] || skip "root ignores directory modes"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+_container_cache_list_entries() { echo "LISTED:$1"; _MOLE_CONTAINER_CACHE_ENTRIES=(); }
+
+root="$HOME/Library/Containers"
+for name in NoRead NoAccess Readable; do
+    mkdir -p "$root/com.example.$name/Data/Library/Caches"
+    touch "$root/com.example.$name/Data/Library/Caches/payload"
+done
+trap 'chmod 700 "$root/com.example.NoRead/Data/Library/Caches" "$root/com.example.NoAccess/Data/Library/Caches"' EXIT
+# 300 matches the TCC-denied shape: searchable but not listable.
+chmod 300 "$root/com.example.NoRead/Data/Library/Caches"
+chmod 000 "$root/com.example.NoAccess/Data/Library/Caches"
+total_size=0
+total_size_partial=false
+cleaned_count=0
+found_any=false
+precise_size_limit=64
+precise_size_used=0
+for name in NoRead NoAccess Readable; do
+    rc=0
+    process_container_cache "$root/com.example.$name" || rc=$?
+    echo "RC:$name=$rc"
+done
+printf 'FOUND=%s CLEANED=%s SIZE=%s PARTIAL=%s\n' \
+    "$found_any" "$cleaned_count" "$total_size" "$total_size_partial"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"LISTED:$HOME/Library/Containers/com.example.NoRead/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"LISTED:$HOME/Library/Containers/com.example.NoAccess/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LISTED:$HOME/Library/Containers/com.example.Readable/Data/Library/Caches"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC:NoRead=0"* && "$output" == *"RC:NoAccess=0"* && "$output" == *"RC:Readable=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"FOUND=false CLEANED=0 SIZE=0 PARTIAL=false"* ]] || { echo "$output"; return 1; }
 }
 
 @test "process_container_cache counts only items safe_remove actually removed (#1471)" {
@@ -5400,8 +5894,7 @@ echo "SECTION_BUDGET=[${_MOLE_CONTAINER_CACHE_PROBE_DEADLINE}]"
 # the cap check the real old render below would be offered.
 (
     run_with_timeout() {
-        local i
-        for i in $(seq 1 20001); do printf '2 %s/%s\n' "$folder" "$(printf '%064x' "$i")-640-480-0-1.bmp"; done
+        awk -v f="$folder" 'BEGIN { for (i = 1; i <= 20001; i++) printf "2 %s/%048d%016x-640-480-0-1.bmp\n", f, 0, i }'
         printf '1 %s/%s\n%s %s/%s\n' "$folder" "$oldest" "$(date +%s)" "$folder" "$newest"
     }
     _wallpaper_stale_render_files
@@ -5637,4 +6130,269 @@ BASH
     [ "${#lines[@]}" -eq 2 ]
     [ "${lines[0]}" = "$HOME/Library/pnpm/store" ]
     [ "${lines[1]}" = "$HOME/custom pnpm/store" ]
+}
+
+@test "clean_user_essentials skips typescript cache and env-relocated CARGO_HOME / RUSTUP_HOME" {
+    mkdir -p \
+        "$HOME/Library/Caches/typescript/5.8" \
+        "$HOME/Library/Caches/cargo-home/bin" \
+        "$HOME/Library/Caches/rustup-home/toolchains" \
+        "$HOME/Library/Caches/ordinary-cache"
+    printf 'ts\n' > "$HOME/Library/Caches/typescript/5.8/a"
+    printf 'bin\n' > "$HOME/Library/Caches/cargo-home/bin/cargo"
+    printf 'tc\n' > "$HOME/Library/Caches/rustup-home/toolchains/stable"
+    printf 'ok\n' > "$HOME/Library/Caches/ordinary-cache/tmp"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        CARGO_HOME="$HOME/Library/Caches/cargo-home" \
+        RUSTUP_HOME="$HOME/Library/Caches/rustup-home" \
+        /bin/bash --noprofile --norc << 'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+_clean_user_log_directory() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+safe_clean_guarded() {
+    shift
+    while [[ $# -gt 1 ]]; do
+        printf 'TARGET=%s\n' "$1"
+        shift
+    done
+}
+clean_user_essentials
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"TARGET=$HOME/Library/Caches/ordinary-cache"* ]] || return 1
+    [[ "$output" != *"typescript"* ]] || return 1
+    [[ "$output" != *"cargo-home"* ]] || return 1
+    [[ "$output" != *"rustup-home"* ]] || return 1
+}
+
+@test "clean_application_support_logs skips empty cache folders without probing process use" {
+    local support_home="$HOME/support-empty-fast"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/EmptyApp/Code Cache" "$support/EmptyApp/GPUCache" "$support/EmptyApp/Crashpad/completed"
+    local probe_log="$BATS_TEST_TMPDIR/in-use.calls"
+    : > "$probe_log"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" PROBE_LOG="$probe_log" DRY_RUN=true \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_dir_in_use() { printf '%s\n' "$1" >> "$PROBE_LOG"; return 1; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(wc -l < "$probe_log" | tr -d ' ')" -eq 0 ]
+}
+
+@test "clean_user_essentials retains cache folders holding UNIX sockets and handles probe states" {
+    command -v python3 > /dev/null 2>&1 || skip "python3 required"
+    local sock_home="$HOME/sock-cache-home"
+    rm -rf "$sock_home"
+    mkdir -p "$sock_home/Library/Caches/daemon-d1" \
+        "$sock_home/Library/Caches/daemon-d2/run" \
+        "$sock_home/Library/Caches/ordinary-app"
+    printf 'junk\n' > "$sock_home/Library/Caches/ordinary-app/blob.tmp"
+    printf 'pid\n' > "$sock_home/Library/Caches/daemon-d1/pid"
+    python3 - "$sock_home/Library/Caches/daemon-d1" "$sock_home/Library/Caches/daemon-d2/run" << 'PY'
+import os, socket, sys
+for d in sys.argv[1:]:
+    os.chdir(d)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind("daemon.sock")
+    s.close()
+PY
+
+    # 1. End-to-end real mode through bin/clean.sh: socket roots kept, ordinary root cleaned.
+    run env HOME="$sock_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+_user_cache_root_held_by_singleton() { return 1; }
+clean_application_support_logs() { :; }
+_clean_user_log_directory() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_user_essentials
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -S "$sock_home/Library/Caches/daemon-d1/daemon.sock" ] || { echo "depth-1 socket deleted"; return 1; }
+    [ -S "$sock_home/Library/Caches/daemon-d2/run/daemon.sock" ] || { echo "depth-2 socket deleted"; return 1; }
+    [ ! -e "$sock_home/Library/Caches/ordinary-app" ] || { echo "ordinary cache should be cleaned"; return 1; }
+
+    # 2. Timeout/error on socket probe retains only the failing candidate; signal cancels.
+    mkdir -p "$sock_home/Library/Caches/slow-app" "$sock_home/Library/Caches/cleanable-app"
+    run env HOME="$sock_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+_user_cache_deno_delete_guard() { return 0; }
+_user_cache_root_held_by_singleton() { return 1; }
+
+run_with_timeout() { return 124; }
+_MOLE_SAFE_CLEAN_SKIP_PATH=""
+rc=0
+_user_cache_delete_guard "$HOME/Library/Caches/slow-app" || rc=$?
+printf 'TIMEOUT=%s|%s|\n' "$rc" "${_MOLE_SAFE_CLEAN_SKIP_PATH##*/}"
+
+run_with_timeout() { return 130; }
+_MOLE_SAFE_CLEAN_SKIP_PATH=""
+rc=0
+_user_cache_delete_guard "$HOME/Library/Caches/slow-app" || rc=$?
+printf 'SIGNAL=%s|%s|\n' "$rc" "$_MOLE_SAFE_CLEAN_SKIP_PATH"
+
+run_with_timeout() { shift; "$@"; }
+rc=0
+_user_cache_final_guard "$HOME/Library/Caches/daemon-d1" || rc=$?
+printf 'FINAL_SOCK=%s\n' "$rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"TIMEOUT=1|slow-app|"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIGNAL=130||"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"FINAL_SOCK=1"* ]] || { echo "$output"; return 1; }
+    rm -rf "$sock_home"
+}
+
+@test "_large_prefetch_queue_rows schedules pnpm stores first and queues stale JetBrains dirs" {
+    local order_home="$HOME/large-prefetch-order"
+    rm -rf "$order_home"
+    mkdir -p "$order_home/Library/pnpm/store" \
+        "$order_home/Library/Mail" \
+        "$order_home/.m2/repository" \
+        "$order_home/Library/Application Support/JetBrains/PyCharm2024.3" \
+        "$order_home/Library/Application Support/JetBrains/PyCharm2025.2"
+
+    run env HOME="$order_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+_large_prefetch_queue_rows
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local first_line=""
+    first_line=$(printf '%s\n' "$output" | head -n 1)
+    [[ "$first_line" == "$order_home/Library/pnpm/store" ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"$order_home/Library/Application Support/JetBrains/PyCharm2024.3"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"$order_home/Library/Application Support/JetBrains/PyCharm2025.2"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_user_essentials batches shallow socket scan across user cache directories" {
+    local batch_home="$HOME/batch-socket-home"
+    rm -rf "$batch_home"
+    mkdir -p "$batch_home/Library/Caches/app-one" \
+        "$batch_home/Library/Caches/app-two" \
+        "$batch_home/Library/Caches/daemon-d1" \
+        "$batch_home/Library/Caches/daemon-d2/sub" \
+        "$batch_home/Library/Logs" \
+        "$batch_home/deno-target" \
+        "$batch_home/.Trash"
+    ln -s "$batch_home/deno-target" "$batch_home/Library/Caches/deno-alias"
+    (cd "$batch_home/Library/Caches/daemon-d1" && python3 -c 'import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind("daemon.sock"); s.close()')
+    (cd "$batch_home/Library/Caches/daemon-d2/sub" && python3 -c 'import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind("daemon.sock"); s.close()')
+
+    local trace="$batch_home/socket-find.trace"
+    : > "$trace"
+
+    run env HOME="$batch_home" DENO_DIR="$batch_home/deno-target" PROJECT_ROOT="$PROJECT_ROOT" TRACE="$trace" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=true
+_clean_user_log_directory() { return 0; }
+clean_trash() { return 0; }
+_clean_recent_items() { return 0; }
+_clean_mail_downloads() { return 0; }
+safe_clean_guarded() {
+    local guard="$1"
+    shift
+    local label="${!#}"
+    local item=""
+    for ((i = 1; i < $#; i++)); do
+        item="${!i}"
+        if "$guard" "$item"; then
+            printf 'ALLOWED:%s:%s\n' "$label" "${item##*/}"
+        fi
+    done
+}
+_orig_run_with_timeout() { shift; "$@"; }
+run_with_timeout() {
+    if [[ "$*" == *"-maxdepth 2 -type s"* ]]; then
+        printf 'SOCK_FIND:%s\n' "$*" >> "$TRACE"
+    fi
+    _orig_run_with_timeout "$@"
+}
+clean_user_essentials
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local find_calls
+    find_calls=$(wc -l < "$trace" | tr -d ' ')
+    [ "$find_calls" -eq 1 ] || { cat "$trace"; echo "expected 1 batched socket find, got $find_calls"; return 1; }
+    [[ "$output" == *"ALLOWED:User app cache:app-one"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"ALLOWED:User app cache:app-two"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"daemon-d1"* && "$output" != *"daemon-d2"* && "$output" != *"deno-alias"* ]] || { echo "$output"; return 1; }
+
+    # 2. Timeout falls back to per-directory _user_cache_holds_socket; signal cancels.
+    local fallback_trace="$batch_home/fallback.trace"
+    : > "$fallback_trace"
+    run env HOME="$batch_home" DENO_DIR="$batch_home/deno-target" PROJECT_ROOT="$PROJECT_ROOT" TRACE="$fallback_trace" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=true
+_clean_user_log_directory() { return 0; }
+clean_trash() { return 0; }
+_clean_recent_items() { return 0; }
+_clean_mail_downloads() { return 0; }
+safe_clean_guarded() {
+    local guard="$1"
+    shift
+    local item=""
+    for ((i = 1; i < $#; i++)); do
+        item="${!i}"
+        "$guard" "$item" || true
+    done
+}
+run_with_timeout() { return 124; }
+_user_cache_holds_socket() {
+    printf 'FALLBACK:%s\n' "${1##*/}" >> "$TRACE"
+    return 1
+}
+clean_user_essentials
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qx 'FALLBACK:app-one' "$fallback_trace" || { cat "$fallback_trace"; return 1; }
+    grep -qx 'FALLBACK:app-two' "$fallback_trace" || { cat "$fallback_trace"; return 1; }
+
+    run env HOME="$batch_home" DENO_DIR="$batch_home/deno-target" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=true
+run_with_timeout() { return 130; }
+rc=0
+clean_user_essentials || rc=$?
+printf 'SIGNAL_RC=%s\n' "$rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIGNAL_RC=130"* ]] || { echo "$output"; return 1; }
+    rm -rf "$batch_home"
 }

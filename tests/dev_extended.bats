@@ -1518,7 +1518,7 @@ EOF
 
 @test "clean_xcode_xctest_devices skips while XCTest process is active" {
     local xctest_root="$HOME/Library/Developer/XCTestDevices"
-    mkdir -p "$xctest_root"
+    mkdir -p "$xctest_root/11111111-2222-3333-4444-555555555555"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1539,7 +1539,7 @@ EOF
 
 @test "clean_xcode_xctest_devices fails closed for booted or unknown simulator state (#1319)" {
     local xctest_root="$HOME/Library/Developer/XCTestDevices"
-    mkdir -p "$xctest_root"
+    mkdir -p "$xctest_root/11111111-2222-3333-4444-555555555555"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1559,6 +1559,32 @@ EOF
     [[ "$output" != *"Xcode XCTestDevices · skipped (Xcode or XCTest running)"* ]] || return 1
     [[ "$output" == *"Xcode XCTestDevices · skipped (process state unknown)"* ]] || return 1
     [[ "$output" != *"UNEXPECTED_SAFE_CLEAN"* ]] || return 1
+}
+
+@test "clean_xcode_xctest_devices stays quiet for an empty root without probing" {
+    local xctest_root="$HOME/EmptyXCTestDevices"
+    mkdir -p "$xctest_root"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_XCODE_XCTEST_DEVICES_DIR="$xctest_root" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+_xctest_devices_activity_state() { echo "UNEXPECTED_PROBE"; return 2; }
+mole_defer_cleanup_family() { echo "UNEXPECTED_DEFER:$1"; }
+safe_clean() { echo "UNEXPECTED_SAFE_CLEAN"; }
+clean_xcode_xctest_devices
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" != *"UNEXPECTED_PROBE"* ]] || return 1
+    [[ "$output" != *"skipped (process state unknown)"* ]] || return 1
+    [[ "$output" != *"UNEXPECTED_DEFER"* ]] || return 1
+    [[ "$output" != *"UNEXPECTED_SAFE_CLEAN"* ]]
 }
 
 @test "clean_xcode_xctest_devices rechecks after safe_clean sizing" {
@@ -2091,6 +2117,10 @@ clean_dev_mobile() { :; }
 clean_dev_jvm() { :; }
 clean_dev_jetbrains_toolbox() { :; }
 clean_dev_ai_agents() { :; }
+# Both read the host process list and may report or signal real processes;
+# tests/clean_automation_browsers.bats and tests/clean_orphan_dev_servers.bats own them.
+clean_dev_automation_browsers() { :; }
+clean_dev_orphan_servers() { :; }
 clean_dev_other_langs() { :; }
 clean_dev_cicd() { :; }
 clean_dev_database() { :; }
@@ -3616,6 +3646,8 @@ clean_dev_ai_agents() {
     _mole_record_clean_cancellation 124
     return 124
 }
+clean_dev_automation_browsers() { echo "UNEXPECTED_LATER_DELETE"; }
+clean_dev_orphan_servers() { echo "UNEXPECTED_LATER_DELETE"; }
 clean_dev_other_langs() { echo "UNEXPECTED_LATER_DELETE"; }
 set +e
 clean_developer_tools

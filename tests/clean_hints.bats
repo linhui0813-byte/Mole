@@ -48,6 +48,30 @@ EOT1
     [[ "$output" != *"/bin"* ]]
 }
 
+@test "project artifact hints name a default root with its on-disk letter case" {
+    # With no purge_paths the hint walks the default roots, which list ~/Code;
+    # an on-disk ~/code must be shown as ~/code, as configured roots already are.
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/hint-case"
+    mkdir -p "$fixture_home/code/proj/node_modules" "$fixture_home/.config/mole"
+    touch "$fixture_home/code/proj/package.json"
+    if [[ ! -d "$fixture_home/Code" ]]; then
+        skip "volume is case-sensitive"
+    fi
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+run_with_timeout() { shift; "$@"; }
+probe_project_artifact_hints
+printf 'examples=%s\n' "${PROJECT_ARTIFACT_HINT_EXAMPLES[*]}"
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+    [[ "$output" == *"code/proj/node_modules"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Code/proj"* ]] || { echo "$output"; return 1; }
+}
+
 @test "project artifact hints skip dataless directories at every depth (#2034)" {
     local root="$HOME/Documents"
     local offline_root="$HOME/OnlineOnly"
@@ -514,6 +538,89 @@ PROBE
 SPIN-STOP"* ]]
 }
 
+@test "show_user_launch_agent_hint_notice parses LaunchAgent plist in a single plutil call" {
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/bin"
+    cat > "$HOME/bin/plutil" << 'WRAP'
+#!/usr/bin/env bash
+printf 'call\n' >> "$HOME/plutil-calls"
+exec /usr/bin/plutil "$@"
+WRAP
+    chmod +x "$HOME/bin/plutil"
+
+    cat > "$HOME/Library/LaunchAgents/com.example.missing-xml.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.missing-xml</string>
+<key>ProgramArguments</key><array><string>/Applications/Missing&amp;App.app/Contents/MacOS/Helper</string></array>
+<key>MachServices</key><dict><key>com.example.mach</key><true/></dict>
+<key>AssociatedBundleIdentifiers</key><array><string>com.example.missing</string></array>
+</dict></plist>
+PLIST
+
+    cat > "$HOME/Library/LaunchAgents/com.example.assoc-only.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.assoc-only</string>
+<key>AssociatedBundleIdentifiers</key><string>com.example.gone</string>
+</dict></plist>
+PLIST
+
+    run env HOME="$HOME" PATH="$HOME/bin:$PATH" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOT8'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+note_activity() { :; }
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+hint_launch_agent_bundle_exists() { return 1; }
+show_user_launch_agent_hint_notice
+EOT8
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Missing&App.app/Contents/MacOS/Helper"* ]] || return 1
+    [[ "$output" == *"Associated app not found: com.example.gone"* ]] || return 1
+    local calls
+    calls=$(wc -l < "$HOME/plutil-calls" | tr -d ' ')
+    [ "$calls" -le 2 ]
+}
+
+@test "hint_parse_launch_agent_plist handles nested dicts, self-closing tags, binary plists, and corrupt plists" {
+    mkdir -p "$HOME/plists"
+    cat > "$HOME/plists/nested.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.nested</string>
+<key>EnvironmentVariables</key><dict><key>Program</key><string>/Applications/Fake.app/Contents/MacOS/Fake</string></dict>
+<key>MachServices</key><dict/>
+<key>AssociatedBundleIdentifiers</key><array><string>com.example.real&amp;id</string></array>
+</dict></plist>
+PLIST
+    cp "$HOME/plists/nested.plist" "$HOME/plists/binary.plist"
+    /usr/bin/plutil -convert binary1 "$HOME/plists/binary.plist"
+    printf 'not a valid plist\n' > "$HOME/plists/corrupt.plist"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOT9'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+
+_hint_parse_launch_agent_plist "$HOME/plists/nested.plist"
+[[ -z "$_HINT_PLIST_PROGRAM" ]] || exit 1
+[[ "$_HINT_PLIST_HAS_MACH" == "1" ]] || exit 2
+[[ "$_HINT_PLIST_ASSOCIATED" == "com.example.real&id" ]] || exit 3
+
+_hint_parse_launch_agent_plist "$HOME/plists/binary.plist"
+[[ -z "$_HINT_PLIST_PROGRAM" ]] || exit 4
+[[ "$_HINT_PLIST_HAS_MACH" == "1" ]] || exit 5
+[[ "$_HINT_PLIST_ASSOCIATED" == "com.example.real&id" ]] || exit 6
+
+if _hint_parse_launch_agent_plist "$HOME/plists/corrupt.plist"; then exit 7; fi
+[[ -z "$_HINT_PLIST_PROGRAM" && "$_HINT_PLIST_HAS_MACH" == "0" && -z "$_HINT_PLIST_ASSOCIATED" ]] || exit 8
+EOT9
+
+    [ "$status" -eq 0 ]
+}
+
 @test "artifact review attempts at most three size probes even when they fail" {
     run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
 source "$PROJECT_ROOT/lib/core/common.sh"
@@ -532,4 +639,50 @@ for n in 1 2 3 4 5; do record_project_artifact_hint "$HOME/project$n/dist"; done
 [[ "$(wc -l < "$HOME/probe-count" | tr -d ' ')" -eq 3 ]] || exit 1
 BASH
     [ "$status" -eq 0 ]
+}
+
+@test "hint_get_path_size_kb_with_timeout parses du output without temp files or awk" {
+    local target="$HOME/hint-size-target"
+    mkdir -p "$target"
+    printf 'hello\n' > "$target/data.txt"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET="$target" /bin/bash --noprofile --norc <<'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+
+mktemp() { echo "UNEXPECTED_MKTEMP" >&2; return 99; }
+awk() { echo "UNEXPECTED_AWK" >&2; return 99; }
+
+size_kb=$(hint_get_path_size_kb_with_timeout "$TARGET" 2)
+[[ "$size_kb" =~ ^[0-9]+$ ]] || exit 1
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "probe_project_artifact_hints skips nested child listing when project has only artifact dirs" {
+    local root="$HOME/hints-only-artifacts"
+    mkdir -p "$root/proj-a/node_modules" "$root/proj-b/packages/dist"
+    printf '%s\n' "$root" > "$HOME/.config/mole/purge_paths"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" HINTS_ROOT="$root" /bin/bash --noprofile --norc <<'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+
+calls_file="$HOME/child-calls.log"
+: > "$calls_file"
+hint_collect_child_dirs_with_timeout() {
+    printf '%s\n' "$1" >> "$calls_file"
+    local parent="$1" out="$2"
+    find "$parent" -mindepth 1 -maxdepth 1 -type d -print0 > "$out"
+}
+
+probe_project_artifact_hints
+[[ "$PROJECT_ARTIFACT_HINT_COUNT" -eq 2 ]] || exit 1
+calls=$(cat "$calls_file")
+[[ "$calls" != *"proj-a"* ]] || { echo "proj-a should skip nested find"; exit 2; }
+[[ "$calls" == *"proj-b"* ]] || { echo "proj-b should still scan packages"; exit 3; }
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }

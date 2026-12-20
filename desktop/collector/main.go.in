@@ -47,13 +47,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Mole Dashboard collector accepts no arguments")
 		os.Exit(2)
 	}
-	// Reuse the exact upstream process parser, keeping its complete, validated
-	// sample for the desktop table rather than changing the CLI's top-five API.
+	// The CLI's native fast path names only ranked and watched processes.
+	// Use upstream's full ps sample for searchable names on every desktop row.
 	var mu sync.Mutex
 	var processes []ProcessInfo
-	original := collectProcessesFunc
-	collectProcessesFunc = func() (processSample, error) {
-		sample, err := original()
+	collectProcessesFunc = func(_ processNameNeeds) (processSample, error) {
+		sample, err := collectProcessesWithPS()
 		if err == nil {
 			mu.Lock()
 			processes = slices.Clone(sample.processes)

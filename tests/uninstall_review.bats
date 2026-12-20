@@ -288,6 +288,9 @@ MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< $'d\n'
 [[ $(grep -Fxc "$app" "$HOME/measured") -eq 1 ]] || exit 1
 grep -Fxq "$data" "$HOME/measured" || exit 1
 [[ $total_estimated_size -eq 30 ]] || exit 1
+# Scan, data-review total and the first draw; the redraw after D reuses the
+# size the first draw measured within this confirmation.
+[[ $(grep -Fxc "$cache" "$HOME/measured") -eq 3 ]] || exit 1
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
@@ -472,12 +475,13 @@ one_group="$HOME/Library/Group Containers/group.com.example.one"
 two_data="$HOME/Library/Preferences/com.example.two.plist"
 # Upper case on purpose: APFS folds case, so the holdback must too.
 two_profile="$HOME/Library/Application Support/GOOGLE/Chrome"
+dia_profile="$HOME/Library/Application Support/DIA"
 one_app="$HOME/Applications/One.app"
 two_app="$HOME/Applications/Two.app"
-mkdir -p "$one_data" "$one_group" "$two_profile" "$one_app" "$two_app" "$HOME/Library/Preferences"
+mkdir -p "$one_data" "$one_group" "$two_profile" "$dia_profile/User Data/Default" "$one_app" "$two_app" "$HOME/Library/Preferences"
 touch "$two_data"
 one=$(printf '%s\n' "$one_data" "$one_group" | base64 | tr -d '\n')
-two=$(printf '%s\n' "$two_data" "$two_profile" | base64 | tr -d '\n')
+two=$(printf '%s\n' "$two_data" "$two_profile" "$dia_profile" | base64 | tr -d '\n')
 app_details=(
     "One|$one_app|com.example.one|12|$one||true|false|false|||||none||||"
     "Two|$two_app|com.example.two|12|$two||true|false|false|||||none||||"
@@ -497,11 +501,12 @@ IFS='|' read -r _ _ _ _ result _ <<< "${app_details[1]}"
 files=$(decode_file_list "$result" Two)
 [[ "$files" == *"$two_data"* ]] || exit 1
 [[ "$files" != *"$two_profile"* ]] || exit 1
+[[ "$files" != *"$dia_profile"* ]] || exit 1
 [[ -d "$one_data" && -f "$two_data" && -d "$two_profile" ]] || exit 1
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     local kept="${output##*Personal data kept:}"
-    [[ "$kept" == *"group.com.example.one"* && "$kept" == *"GOOGLE/Chrome"* ]] || { echo "$output"; return 1; }
+    [[ "$kept" == *"group.com.example.one"* && "$kept" == *"GOOGLE/Chrome"* && "$kept" == *"Application Support/DIA"* ]] || { echo "$output"; return 1; }
     [[ "$kept" != *"Application Support/One"* && "$kept" != *"com.example.two.plist"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *", including personal data"* ]] || { echo "$output"; return 1; }
 }
@@ -654,6 +659,34 @@ SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "--with-data holds back the legacy LM Studio home with its models and chats" {
+    run env HOME="$HOME/lmstudio-holdback" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+legacy="$HOME/.cache/lm-studio"
+mkdir -p "$legacy/models/example" "$HOME/Library/Application Support/ExampleChat"
+# LM Studio 0.3.5 and earlier kept models, presets and chats here, and
+# find_app_files really emits it for the app.
+grep -Fx "$legacy" <<< "$(find_app_files com.lmstudio.lmstudio "LM Studio")" || exit 1
+for path in "$legacy" "$legacy/models"; do
+    _uninstall_data_preselect_holdback "$path" || { echo "selected: $path"; exit 1; }
+done
+if _uninstall_data_preselect_holdback "$legacy-backup"; then exit 1; fi
+files=$(printf '%s\n' "$legacy" "$HOME/Library/Application Support/ExampleChat")
+encoded=$(printf '%s' "$files" | base64 | tr -d '\n')
+_review_original_details=("LM Studio|$HOME/Applications/LM Studio.app|com.lmstudio.lmstudio|1|$encoded|")
+_review_personal_paths=() _review_selected_paths=() _review_auto_files=() _review_personal_files=() _review_app_sizes=()
+calculate_total_size() { printf '1\n'; }
+MOLE_UNINSTALL_WITH_DATA=1 _uninstall_prepare_data_review
+# Still listed, so D can select it.
+[[ "${_review_personal_paths[*]}" == *.cache/lm-studio* ]] || exit 1
+[[ "${_review_selected_paths[*]}" != *.cache/lm-studio* ]] || exit 1
+[[ "${_review_selected_paths[*]}" == *ExampleChat* ]] || exit 1
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "without Full Disk Access, other apps' container rows are listed unmeasured" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
 set -euo pipefail
@@ -675,10 +708,10 @@ mkdir -p "$container/Data" "$group/Data" "$support"
 files=$(printf '%s\n%s\n%s' "$container" "$group" "$support")
 
 MOLE_HAS_FDA=0
-[[ "$(format_uninstall_preview_path "$container")" != *"· "* ]] || exit 1
-[[ "$(format_uninstall_preview_path "$group")" != *"· "* ]] || exit 2
+[[ "$(_uninstall_measure_preview_path_line "$container")" != *"· "* ]] || exit 1
+[[ "$(_uninstall_measure_preview_path_line "$group")" != *"· "* ]] || exit 2
 [[ "$(calculate_total_size "$files")" == 8 ]] || exit 3
-[[ "$(format_uninstall_preview_path "$support")" == *"· "* ]] || exit 4
+[[ "$(_uninstall_measure_preview_path_line "$support")" == *"· "* ]] || exit 4
 if grep -F -e "Containers" "$log"; then exit 5; fi
 
 : > "$log"; MOLE_HAS_FDA=unknown

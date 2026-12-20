@@ -21,7 +21,13 @@ readonly MOLE_ERR_OWNER_UNVERIFIED=16
 readonly MOLE_ERR_APP_REAPPEARED=17
 
 # Ensure dependencies are loaded
-_MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${_MOLE_CORE_DIR:-}" ]]; then
+    _mole_src="${BASH_SOURCE[0]}"
+    _mole_dir="${_mole_src%/*}"
+    [[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+    _MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+    unset _mole_src _mole_dir
+fi
 if [[ -z "${MOLE_BASE_LOADED:-}" ]]; then
     # shellcheck source=lib/core/base.sh
     source "$_MOLE_CORE_DIR/base.sh"
@@ -243,7 +249,11 @@ _mole_user_cache_scope() {
     # stay outside this gate; they have their own process probes. The separator
     # is excluded so the caller can split this Bash-3.2-compatible record.
     [[ "$component" == *.* && "$component" != .* && "$component" != *"|"* ]] || return 1
-    printf '%s|%s\n' "$component" "$scope_type"
+    if [[ $# -gt 1 ]]; then
+        printf -v "$2" '%s|%s' "$component" "$scope_type"
+    else
+        printf '%s|%s\n' "$component" "$scope_type"
+    fi
     return 0
 }
 
@@ -286,9 +296,14 @@ _mole_is_user_cache_sqlite_family_path() {
 # do: `brew fetch` writes `<sha>--<name>.incomplete` and holds it open for the
 # length of the transfer, and a blanket sweep of that directory deleted six
 # in-flight cask downloads out from under a running fetch (#1594).
+# electron-updater writes `temp-<name>` (or `<n>-temp-<name>` on retry) under
+# `~/Library/Caches/<app>-updater/pending/` and renames it on completion;
+# sweeping that directory mid-transfer lets POSIX writes finish on the unlinked
+# descriptor and then fails the final rename with ENOENT.
 _mole_is_incomplete_download_path() {
     local downloads_root="${HOME%/}/Downloads"
     local brew_downloads="${HOME%/}/Library/Caches/Homebrew/downloads"
+    local caches_root="${HOME%/}/Library/Caches"
     local path="$1"
     case "$path" in
         "$downloads_root"/*.download | "$downloads_root"/*.crdownload | "$downloads_root"/*.part)
@@ -297,8 +312,86 @@ _mole_is_incomplete_download_path() {
         "$brew_downloads"/*.incomplete)
             [[ "${path#"$brew_downloads"/}" != */* ]]
             ;;
+        "$caches_root"/*-updater/pending/*temp-*)
+            local rel="${path#"$caches_root"/}"
+            local cache_dir="${rel%%/*}"
+            local after_cache="${rel#*/}"
+            local file="${after_cache#pending/}"
+            [[ "$cache_dir" != "-updater" && "$after_cache" == pending/* && "$file" != */* ]] || return 1
+            [[ "$file" == temp-* || "$file" =~ ^[0-9]+-temp- ]]
+            ;;
         *) return 1 ;;
     esac
+}
+
+# Return 0 when path is a non-symlinked electron-updater cache root
+# (`~/Library/Caches/<app>-updater`) or its `pending/` subdirectory.
+_mole_is_electron_updater_cache_dir() {
+    local caches_root="${HOME%/}/Library/Caches"
+    local path="${1%/}"
+    case "$path" in
+        "$caches_root"/*-updater)
+            local name="${path#"$caches_root"/}"
+            [[ "$name" != "-updater" && "$name" != */* && -d "$path" && ! -L "$path" ]]
+            ;;
+        "$caches_root"/*-updater/pending)
+            local rel="${path#"$caches_root"/}"
+            local name="${rel%/pending}"
+            [[ "$name" != "-updater" && "$name" != */* && -d "$path" && ! -L "$path" ]]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Check whether path is an in-use incomplete download file or an
+# electron-updater cache directory holding an active `pending/temp-*` transfer.
+# Returns: 0 = in use, 1 = idle or no partial download present, 2 = could not
+# tell, >=128 = signal.
+_mole_incomplete_download_open_state() {
+    local path="${1%/}"
+    if _mole_is_incomplete_download_path "$path"; then
+        _mole_paths_have_open_handle "$path"
+        return $?
+    fi
+
+    _mole_is_electron_updater_cache_dir "$path" || return 1
+
+    local pending_dir="$path"
+    case "$path" in
+        */pending) ;;
+        *) pending_dir="$path/pending" ;;
+    esac
+    [[ -d "$pending_dir" && ! -L "$pending_dir" ]] || return 1
+    [[ -r "$pending_dir" ]] || return 2
+
+    # Shadow GLOBIGNORE and turn off failglob so caller shell state cannot hide
+    # in-flight temp-* files or abort an empty pending/ directory.
+    local GLOBIGNORE=""
+    local restore_failglob=false
+    if shopt -q failglob; then
+        restore_failglob=true
+        shopt -u failglob
+    fi
+    # Broad *-temp-* glob avoids a shfmt v3.13 parser quirk on [0-9]* inside
+    # arrays; the regex check below narrows to <n>-temp-* and temp-*.
+    local -a raw_candidates=("$pending_dir"/temp-* "$pending_dir"/*-temp-*)
+    if [[ "$restore_failglob" == "true" ]]; then
+        shopt -s failglob
+    fi
+
+    local -a partial_files=()
+    local candidate base
+    if [[ ${#raw_candidates[@]} -gt 0 ]]; then
+        for candidate in "${raw_candidates[@]}"; do
+            [[ -f "$candidate" && ! -L "$candidate" ]] || continue
+            base="${candidate##*/}"
+            [[ "$base" == temp-* || "$base" =~ ^[0-9]+-temp- ]] || continue
+            partial_files[${#partial_files[@]}]="$candidate"
+        done
+    fi
+
+    [[ ${#partial_files[@]} -gt 0 ]] || return 1
+    _mole_paths_have_open_handle "${partial_files[@]}"
 }
 
 _mole_user_cache_sqlite_main_path() {
@@ -326,10 +419,16 @@ _mole_sqlite_family_base_path() {
 # at it, which would make every slowly-measured cache report its owner as live.
 _MOLE_PROCESS_TABLE=""
 _MOLE_PROCESS_TABLE_STATE=""
+_MOLE_PROCESS_TABLE_LOWER=""
+_MOLE_PROCESS_TABLE_LOWER_SRC=""
+_MOLE_PROCESS_TABLE_LOWER_SET=false
 
 _mole_reset_process_snapshot() {
     _MOLE_PROCESS_TABLE=""
     _MOLE_PROCESS_TABLE_STATE=""
+    _MOLE_PROCESS_TABLE_LOWER=""
+    _MOLE_PROCESS_TABLE_LOWER_SRC=""
+    _MOLE_PROCESS_TABLE_LOWER_SET=false
     _MOLE_USER_CACHE_OWNER_STATE_CACHE=""
 }
 
@@ -472,18 +571,30 @@ _mole_user_cache_owner_process_state() {
         return 2
     fi
     local table="$_MOLE_PROCESS_TABLE"
+    if [[ "$_MOLE_PROCESS_TABLE_LOWER_SET" != true || "$_MOLE_PROCESS_TABLE_LOWER_SRC" != "$table" ]]; then
+        if [[ -n "$table" ]]; then
+            _MOLE_PROCESS_TABLE_LOWER=$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<< "$table")
+        else
+            _MOLE_PROCESS_TABLE_LOWER=""
+        fi
+        _MOLE_PROCESS_TABLE_LOWER_SRC="$table"
+        _MOLE_PROCESS_TABLE_LOWER_SET=true
+    fi
+    local lower_table="$_MOLE_PROCESS_TABLE_LOWER"
 
-    # Feed the table by here-string, never through a pipe. `grep -q` exits on
-    # its first match, and the printf still writing into that closed pipe takes
-    # SIGPIPE, which bash reports as "printf: write error: Broken pipe" on
-    # stderr; during `mo clean` that lands in the middle of the user's output.
+    local lower_owner=""
+    mole_ascii_lowercase lower_owner "$owner"
     local state=1
-    if LC_ALL=C grep -qiF -- "$owner" <<< "$table"; then
+    if [[ -n "$lower_owner" && "$lower_table" == *"$lower_owner"* ]]; then
         state=0
     fi
 
     local leaf="${owner##*.}"
+    local lower_leaf=""
     if [[ $state -eq 1 && -n "$leaf" && "$leaf" != "$owner" && ${#leaf} -ge 4 ]]; then
+        mole_ascii_lowercase lower_leaf "$leaf"
+    fi
+    if [[ $state -eq 1 && -n "$lower_leaf" && "$lower_table" == *"$lower_leaf"* ]]; then
         # "com" is in every reverse-DNS id and corroborates nothing.
         local -a corroborators=()
         local old_ifs="$IFS"
@@ -900,16 +1011,48 @@ _mole_container_cache_has_open_handle() {
     return 1
 }
 
+# An Electron app that never asks for the single-instance lock writes no
+# SingletonLock (MongoDB Compass 1.53.4 ran without one), but Chromium
+# starts its helpers with --user-data-dir=<userData>. Returns 1 only when
+# pgrep answers that no process names the folder that way; a match, a
+# timeout or any other pgrep failure returns 0, because an unknown owner
+# must not authorize deletion.
+# Only a folder with Code Cache or GPUCache is asked, so the other folders
+# under Application Support cost no process probe. The value must end the
+# command line or be followed by another "--" option, so ".../Foo" is not
+# read out of ".../Foo Bar".
+_app_support_dir_named_by_running_process() {
+    local dir="$1"
+    [[ -d "$dir/Code Cache" || -d "$dir/GPUCache" ]] || return 1
+    local escaped=""
+    escaped=$(_mole_regex_escape "$dir") || return 0
+    [[ -n "$escaped" ]] || return 0
+    local pgrep_rc=0
+    run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" pgrep -f -- \
+        "--user-data-dir=${escaped}( --|\$)" < /dev/null > /dev/null 2>&1 || pgrep_rc=$?
+    [[ $pgrep_rc -eq 1 ]] && return 1
+    # Callers read any non-zero answer as idle, so an interrupt cannot be
+    # returned; record it so the next deletion sink stops the run instead.
+    if mole_rc_signal "$pgrep_rc"; then
+        _mole_record_clean_cancellation "$pgrep_rc" "Application Support owner probe"
+    fi
+    return 0
+}
+
 # Chromium and Electron apps hold <userData>/SingletonLock, a link to
 # "<host>-<pid>", while they run and remove it when they quit, so a live pid
 # means the Code Cache and GPUCache beside it are in use (Docker Desktop,
 # VS Code, T3 Code). Returns 0 while the app runs or the lock cannot be read,
-# 1 when there is no lock or its pid is gone. Lives here, not in a clean
+# 1 when its pid is gone. Without a lock, a running process started with
+# --user-data-dir=<this folder> decides instead. Lives here, not in a clean
 # module, because both the Application Support sweep and the Service Worker
 # cleaner ask it.
 app_support_dir_in_use() {
     local lock="$1/SingletonLock"
-    [[ -L "$lock" ]] || return 1
+    if [[ ! -L "$lock" ]]; then
+        _app_support_dir_named_by_running_process "$1"
+        return
+    fi
     local target="" pid=""
     target=$(readlink "$lock" 2> /dev/null) || return 0
     pid="${target##*-}"
@@ -949,9 +1092,20 @@ _mole_should_refuse_live_user_cache_path() {
     _MOLE_CONTAINER_CACHE_PROBE_PARENT_ID=""
     _MOLE_CONTAINER_CACHE_PROBE_TARGET_ID=""
     local scope=""
-    scope=$(_mole_user_cache_scope "$path") || return 1
+    _mole_user_cache_scope "$path" scope || return 1
     local owner="${scope%%|*}"
     local scope_type="${scope#*|}"
+
+    # When complete lsof visibility is already memoized as unknown, a container
+    # cache handle probe cannot prove idleness, so skip rebuilding the process
+    # table for an existing target that is already guaranteed to be retained.
+    # Never probe _mole_complete_lsof_mode here so its memoization ordering stays intact.
+    if [[ -e "$path" && "$scope_type" == "container" &&
+        "${_MOLE_DEFER_CONTAINER_HANDLE_PROBE:-false}" != "true" &&
+        "${_MOLE_COMPLETE_LSOF_MODE:-}" == "unknown" ]]; then
+        debug_log "Container cache handle not conclusively idle, keep: $path"
+        return 0
+    fi
 
     local process_state=0
     _mole_user_cache_owner_process_state "$owner" || process_state=$?
@@ -1085,8 +1239,10 @@ _mole_path_is_within_existing_root() {
 # Deletion policy only. App/data protection stays in app_protection.sh.
 _mole_is_critical_deletion_path() {
     local path="$1"
+    local lower_path=""
+    mole_ascii_lowercase lower_path "$path"
 
-    case "$path" in
+    case "$lower_path" in
         # Homebrew (Intel) and user-installed software live here; individual
         # entries stay deletable. The Homebrew roots themselves are still
         # critical roots and must fall through to the deny arms below.
@@ -1098,17 +1254,17 @@ _mole_is_critical_deletion_path() {
             /dev | /dev/* | \
             /sbin | /sbin/* | \
             /usr | /usr/* | \
-            /System | /System/* | \
-            /Library | /Library/Apple | /Library/Apple/* | \
-            /Library/Application\ Support | \
-            /Library/Extensions | /Library/Extensions/* | \
-            /Library/Keychains | /Library/Keychains/* | \
-            /Applications | \
-            /Applications/Finder.app | /Applications/Finder.app/* | \
-            /Applications/Safari.app | /Applications/Safari.app/* | \
-            /Volumes | \
+            /system | /system/* | \
+            /library | /library/apple | /library/apple/* | \
+            /library/application\ support | \
+            /library/extensions | /library/extensions/* | \
+            /library/keychains | /library/keychains/* | \
+            /applications | \
+            /applications/finder.app | /applications/finder.app/* | \
+            /applications/safari.app | /applications/safari.app/* | \
+            /volumes | \
             /opt | /opt/homebrew | \
-            /Users | /Users/Shared | /Users/Guest | /Users/Guest/*)
+            /users | /users/shared | /users/guest | /users/guest/*)
             return 0
             ;;
         /private | /private/tmp)
@@ -1128,8 +1284,8 @@ _mole_is_critical_deletion_path() {
     # deletable. A single case glob cannot express "exactly one component
     # under /Users", so match one level here: this catches the empty-variable
     # collapse "/Users/$user/$leaf" -> "/Users/<name>" that would otherwise
-    # hand rm -rf an entire home directory.
-    if [[ "$path" == /Users/* && "$path" != /Users/*/* ]]; then
+    # hand rm -rf an entire home directory, including APFS case variants.
+    if [[ "$lower_path" == /users/* && "$lower_path" != /users/*/* ]]; then
         return 0
     fi
 
@@ -1196,6 +1352,108 @@ _mole_record_uninstall_refusal() {
     _MOLE_UNINSTALL_REFUSAL_REASONS+=("$2")
 }
 
+# Resolve a symlink target component-by-component from the symlink's physical
+# parent directory. Expands intermediate symlinks (including dangling ones) up
+# to a hop cap so symlink loops fail closed and chains like `middle/child`
+# (where `middle -> /etc/missing`) still trip protected-path checks. Preserves
+# literal trailing newlines via sentinels on pwd/readlink.
+_MOLE_RESOLVED_SYMLINK_TARGET=""
+_mole_resolve_symlink_target_path() {
+    local link_path="$1"
+    local link_target="$2"
+    _MOLE_RESOLVED_SYMLINK_TARGET=""
+
+    local -a stack=()
+    local depth=0
+    local pending=""
+
+    if [[ "$link_target" == /* ]]; then
+        pending="${link_target#/}"
+    else
+        local link_dir="${link_path%/*}"
+        [[ -n "$link_dir" ]] || link_dir="/"
+        local physical_link_dir=""
+        physical_link_dir=$(CDPATH='' cd -P -- "$link_dir" 2> /dev/null && pwd -P && printf x) || return 1
+        physical_link_dir="${physical_link_dir%$'\n'x}"
+
+        local init_rest="${physical_link_dir#/}"
+        local init_seg=""
+        while [[ -n "$init_rest" ]]; do
+            if [[ "$init_rest" == */* ]]; then
+                init_seg="${init_rest%%/*}"
+                init_rest="${init_rest#*/}"
+            else
+                init_seg="$init_rest"
+                init_rest=""
+            fi
+            [[ -n "$init_seg" ]] || continue
+            stack[depth]="$init_seg"
+            depth=$((depth + 1))
+        done
+        pending="$link_target"
+    fi
+
+    local hops=0
+    local max_hops=40
+    local segment="" cur_path="" next_path="" next_target="" i=0
+    while [[ -n "$pending" ]]; do
+        if [[ "$pending" == */* ]]; then
+            segment="${pending%%/*}"
+            pending="${pending#*/}"
+        else
+            segment="$pending"
+            pending=""
+        fi
+        case "$segment" in
+            "" | ".")
+                continue
+                ;;
+            "..")
+                if [[ $depth -gt 0 ]]; then
+                    depth=$((depth - 1))
+                    unset "stack[$depth]"
+                fi
+                continue
+                ;;
+        esac
+
+        cur_path=""
+        i=0
+        while [[ $i -lt $depth ]]; do
+            cur_path+="/${stack[i]}"
+            i=$((i + 1))
+        done
+        next_path="${cur_path}/${segment}"
+
+        if [[ -L "$next_path" ]]; then
+            hops=$((hops + 1))
+            [[ $hops -le $max_hops ]] || return 1
+            next_target=$(readlink -n -- "$next_path" 2> /dev/null && printf x) || return 1
+            next_target="${next_target%x}"
+            if [[ "$next_target" == /* ]]; then
+                stack=()
+                depth=0
+                pending="${next_target#/}${pending:+/$pending}"
+            else
+                pending="${next_target}${pending:+/$pending}"
+            fi
+            continue
+        fi
+
+        stack[depth]="$segment"
+        depth=$((depth + 1))
+    done
+
+    local normalized=""
+    i=0
+    while [[ $i -lt $depth ]]; do
+        normalized+="/${stack[i]}"
+        i=$((i + 1))
+    done
+    [[ -n "$normalized" ]] || normalized="/"
+    _MOLE_RESOLVED_SYMLINK_TARGET="$normalized"
+}
+
 # Validate path for deletion (absolute, no traversal, not system dir)
 # A refusal leaves its fixed operations-log reason in _MOLE_VALIDATION_REASON
 # so the sink that asked can record why the path stayed.
@@ -1242,23 +1500,23 @@ validate_path_for_deletion() {
 
     # Check symlink target if path is a symbolic link
     if [[ -L "$path" ]]; then
-        local link_target
-        link_target=$(readlink "$path" 2> /dev/null) || {
+        local link_target=""
+        link_target=$(readlink -n -- "$path" 2> /dev/null && printf x) || {
             log_error "Cannot read symlink: $path"
             return 1
         }
+        link_target="${link_target%x}"
 
-        # Resolve relative symlinks to absolute paths for validation
-        local resolved_target="$link_target"
-        if [[ "$link_target" != /* ]]; then
-            local link_dir
-            link_dir=$(dirname "$path")
-            resolved_target=$(cd "$link_dir" 2> /dev/null && cd "$(dirname "$link_target")" 2> /dev/null && pwd)/$(basename "$link_target") || resolved_target=""
+        if ! _mole_resolve_symlink_target_path "$policy_path" "$link_target"; then
+            log_error "Cannot resolve symlink target: $path -> $link_target"
+            return 1
         fi
+        local resolved_target="$_MOLE_RESOLVED_SYMLINK_TARGET"
 
         # Validate resolved target against protected paths
         if [[ -n "$resolved_target" ]]; then
-            resolved_target=$(_mole_normalize_deletion_policy_path "$resolved_target")
+            resolved_target=$(_mole_normalize_deletion_policy_path "$resolved_target" && printf x)
+            resolved_target="${resolved_target%$'\n'x}"
             if _mole_is_critical_deletion_path "$resolved_target"; then
                 log_error "Symlink points to protected system path: $path -> $resolved_target"
                 return 1
@@ -1361,12 +1619,13 @@ validate_path_for_deletion() {
         fi
     fi
 
-    # Browser partial downloads are mutable user files, not ordinary caches.
-    # Recheck them here so safe_remove binds the open-handle evidence at the
-    # final deletion boundary instead of trusting an earlier cleanup scan.
-    if _mole_is_incomplete_download_path "$policy_path"; then
+    # Browser, Homebrew, and electron-updater partial downloads are mutable
+    # files, not ordinary caches. Recheck them here so safe_remove binds the
+    # open-handle evidence at the final deletion boundary instead of trusting
+    # an earlier cleanup scan.
+    if _mole_is_incomplete_download_path "$policy_path" || _mole_is_electron_updater_cache_dir "$policy_path"; then
         local download_open_state=0
-        _mole_paths_have_open_handle "$policy_path" || download_open_state=$?
+        _mole_incomplete_download_open_state "$policy_path" || download_open_state=$?
         if mole_rc_timeout_or_signal "$download_open_state"; then
             _mole_record_clean_cancellation "$download_open_state"
             return "$download_open_state"
@@ -1387,6 +1646,14 @@ validate_path_for_deletion() {
         if [[ "${MO_DEBUG:-0}" == "1" ]]; then
             log_warning "Path validation: endpoint-security agent cache skipped: $policy_path"
         fi
+        return 1
+    fi
+
+    # Licence caches that should_protect_path keeps sit under the
+    # /private/var/folders allowlist below, which returns before that check.
+    if declare -f is_licence_darwin_cache_path > /dev/null 2>&1 && is_licence_darwin_cache_path "$policy_path"; then
+        _mole_record_uninstall_refusal "$path" protected
+        debug_log "Path validation: licence cache under var/folders kept: $policy_path"
         return 1
     fi
 
@@ -1465,12 +1732,12 @@ _record_file_ops_dry_run_target() {
         fi
     fi
 
-    # A browser can reopen a partial download while the size probe runs. Keep
-    # dry-run eligibility aligned with the real final sink instead of listing a
-    # file that real cleanup would now refuse.
-    if _mole_is_incomplete_download_path "$path"; then
+    # A browser or updater can open a partial download while the size probe
+    # runs. Keep dry-run eligibility aligned with the real final sink instead
+    # of listing a target that real cleanup would now refuse.
+    if _mole_is_incomplete_download_path "$path" || _mole_is_electron_updater_cache_dir "$path"; then
         local download_open_state=0
-        _mole_paths_have_open_handle "$path" || download_open_state=$?
+        _mole_incomplete_download_open_state "$path" || download_open_state=$?
         if mole_rc_timeout_or_signal "$download_open_state"; then
             return "$download_open_state"
         fi
@@ -1619,8 +1886,8 @@ safe_remove() {
         return 1
     fi
 
-    # Check if path exists
-    if [[ ! -e "$path" ]]; then
+    # Check if path exists (including dangling symlinks)
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
         return 0
     fi
 
@@ -1794,16 +2061,16 @@ safe_remove() {
         exact_probe_target_id="$sqlite_target_id"
     fi
 
-    # Downloads are outside the user-cache owner guard above. Recheck the exact
-    # file after sizing so a browser that resumed the transfer cannot race the
-    # earlier validation into the unlink.
-    if _mole_is_incomplete_download_path "$path"; then
+    # Downloads and electron-updater caches are outside the reverse-DNS user
+    # cache owner guard above. Recheck after sizing so a transfer that started
+    # or resumed while du ran cannot race the earlier validation into unlink.
+    if _mole_is_incomplete_download_path "$path" || _mole_is_electron_updater_cache_dir "$path"; then
         _mole_snapshot_path_identity "$path" || return 1
         local download_parent="$_MOLE_PATH_SNAPSHOT_PARENT"
         local download_parent_id="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
         local download_target_id="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
         local download_open_state=0
-        _mole_paths_have_open_handle "$path" || download_open_state=$?
+        _mole_incomplete_download_open_state "$path" || download_open_state=$?
         if mole_rc_timeout_or_signal "$download_open_state"; then
             _mole_record_clean_cancellation "$download_open_state"
             return "$download_open_state"
@@ -2117,12 +2384,13 @@ safe_sudo_remove() {
         return 1
     fi
 
-    if [[ ! -e "$path" ]]; then
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
         return 0
     fi
 
     if [[ -L "$path" ]]; then
         log_error "Refusing to sudo remove symlink: $path"
+        log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$path" "symlink"
         return 1
     fi
 
@@ -3268,9 +3536,21 @@ _mole_move_path_to_user_trash() {
         run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
             sudo -n /bin/chmod 700 "$stage_dir" 2> /dev/null || handoff_rc=$?
         if [[ $handoff_rc -eq 0 ]]; then
+            local payload_chown_rc=0
             run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
                 sudo -n /usr/sbin/chown -Rhx "$owner_uid:$owner_gid" \
-                "$stage_path" 2> /dev/null || handoff_rc=$?
+                "$stage_path" 2> /dev/null || payload_chown_rc=$?
+            if [[ $payload_chown_rc -ne 0 ]]; then
+                if mole_rc_timeout_or_signal "$payload_chown_rc"; then
+                    handoff_rc=$payload_chown_rc
+                else
+                    # macOS 26/27 input method bundles under /Library/Input Methods can
+                    # return EPERM on recursive payload chown (#2505). Moving stage_path
+                    # into ~/.Trash only requires ownership of stage_dir itself, so fall
+                    # back to handing over stage_dir instead of stranding the bundle.
+                    debug_log "Recursive payload chown failed (rc=$payload_chown_rc); falling back to stage directory handoff: $stage_path"
+                fi
+            fi
         fi
         if [[ $handoff_rc -eq 0 ]]; then
             run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
@@ -3520,6 +3800,10 @@ _mole_delete_log() {
     local target="$4"
 
     local log_file="${MOLE_DELETE_LOG:-$HOME/Library/Logs/mole/deletions.log}"
+    if [[ -L "$log_file" ]]; then
+        _mole_warn_log_broken "symlink: $log_file"
+        return 0
+    fi
     local log_dir
     log_dir="${log_file%/*}"
     [[ "$log_dir" != "$log_file" ]] || log_dir="."
@@ -3533,6 +3817,15 @@ _mole_delete_log() {
         return 0
     fi
 
+    # Rotate and restrict permissions once per deletions log path, including
+    # custom MOLE_DELETE_LOG overrides set after rotate_log_once ran.
+    if [[ "${_MOLE_DELETE_LOG_ROTATED_PATH:-}" != "$log_file" ]]; then
+        if [[ -e "$log_file" || -e "${log_file}.old" ]]; then
+            _mole_rotate_audit_log "$log_file" "$OPLOG_MAX_SIZE_DEFAULT"
+        fi
+        export _MOLE_DELETE_LOG_ROTATED_PATH="$log_file"
+    fi
+
     local ts
     ts=$(date '+%Y-%m-%dT%H:%M:%S%z' 2> /dev/null || echo "unknown")
 
@@ -3540,9 +3833,9 @@ _mole_delete_log() {
     _mole_escape_log_value size_kb "$size_kb"
     _mole_escape_log_value status "$status"
     _mole_escape_log_value target "$target"
-    if ! printf '%s\t%s\t%s\t%s\t%s\n' \
-        "$ts" "$mode" "$size_kb" "$status" "$target" \
-        >> "$log_file" 2> /dev/null; then
+    local log_line
+    printf -v log_line '%s\t%s\t%s\t%s\t%s' "$ts" "$mode" "$size_kb" "$status" "$target"
+    if ! _mole_append_private_lines "$log_file" "$log_line"; then
         _mole_warn_log_broken "write to: $log_file"
     fi
 }

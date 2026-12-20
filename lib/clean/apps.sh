@@ -60,14 +60,14 @@ clean_ds_store_tree() {
         local ds_target_id="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
         local size
         size=$(get_file_size "$ds_file")
+        local size_kb=$(((size + 1023) / 1024))
         if [[ "$DRY_RUN" == "true" ]] && declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
             if ! _mole_path_matches_identity \
                 "$ds_file" "$ds_parent" "$ds_parent_id" "$ds_target_id"; then
                 continue
             fi
-            local preview_size_kb=$(((size + 1023) / 1024))
             local preview_rc=0
-            mole_record_user_sink_dry_run_target "$ds_file" "$preview_size_kb" 1 true || preview_rc=$?
+            mole_record_user_sink_dry_run_target "$ds_file" "$size_kb" 1 true || preview_rc=$?
             if mole_rc_timeout_or_signal "$preview_rc"; then
                 delete_rc=$preview_rc
                 break
@@ -77,7 +77,7 @@ clean_ds_store_tree() {
         fi
         if [[ "$DRY_RUN" != "true" ]]; then
             local remove_rc=0
-            safe_remove "$ds_file" true "" "" \
+            safe_remove "$ds_file" true "$size_kb" "" \
                 "$ds_parent" "$ds_parent_id" "$ds_target_id" \
                 2> /dev/null || remove_rc=$?
             if mole_rc_timeout_or_signal "$remove_rc"; then
@@ -602,6 +602,10 @@ scan_installed_apps() {
                 printf '%s\n' "$app_dir" >> "$scan_tmp_dir/scan_failures.list"
                 exit 1
             fi
+            local -a worker_apps=()
+            local -a worker_plists=()
+            local -a worker_batch_pos=()
+            local -a batch_plists=()
             while IFS= read -r app_path; do
                 [[ -n "$app_path" ]] || continue
                 # The wrapped payload inside an iOS app is the same install as
@@ -645,38 +649,82 @@ scan_installed_apps() {
                         plist_path="$flat_plist"
                     fi
                 fi
+                # A plist can become readable during the batch. Only use a
+                # result for the app that actually submitted that plist.
+                if [[ -f "$plist_path" && -r "$plist_path" ]]; then
+                    worker_batch_pos[${#worker_apps[@]}]=${#batch_plists[@]}
+                    batch_plists+=("$plist_path")
+                fi
+                worker_apps+=("$app_path")
+                worker_plists+=("$plist_path")
+            done <<< "$app_paths"
+
+            local -a batch_ids=()
+            local batch_active=false
+            if [[ ${#batch_plists[@]} -gt 0 ]] && declare -F _mole_plutil_batch_extract_cfbundle_ids > /dev/null 2>&1; then
+                local batch_out_file="$scan_tmp_dir/apps_${dir_idx}.plutil"
+                local batch_rc=0
+                _mole_plutil_batch_extract_cfbundle_ids "$batch_out_file" "" "${batch_plists[@]}" || batch_rc=$?
+                if [[ $batch_rc -ge 128 ]]; then
+                    rm -f "$batch_out_file" # SAFE: exact batch plutil scratch file created inside scan_tmp_dir
+                    exit "$batch_rc"
+                fi
+                if [[ $batch_rc -eq 0 && -f "$batch_out_file" ]]; then
+                    local _bid=""
+                    while IFS= read -r _bid || [[ -n "$_bid" ]]; do
+                        batch_ids+=("$_bid")
+                    done < "$batch_out_file"
+                    batch_active=true
+                fi
+                rm -f "$batch_out_file" # SAFE: exact batch plutil scratch file created inside scan_tmp_dir
+            fi
+
+            local idx=0 batch_pos
+            local total_worker_apps=${#worker_apps[@]}
+            while ((idx < total_worker_apps)); do
+                app_path="${worker_apps[$idx]}"
+                local plist_path="${worker_plists[$idx]}"
                 local bundle_id=""
-                if [[ ! -f "$plist_path" || ! -r "$plist_path" ]] ||
-                    ! bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist_path" 2> /dev/null) ||
-                    [[ -z "$bundle_id" || "$bundle_id" == "missing value" ]]; then
-                    # A plist that parses and simply carries no
-                    # CFBundleIdentifier is an answer, not a failed read.
-                    # Vendor uninstallers and Steam launchers ship those, and a
-                    # bundle with no id owns no bundle-id-named leftovers, so
-                    # leaving it out of the list cannot invent an orphan.
-                    # Anything that will not parse still fails the scan closed,
-                    # because there the id may exist and simply be unreadable,
-                    # which is what would turn a live app's data into an orphan.
-                    if [[ -f "$plist_path" ]] && /usr/bin/plutil -lint "$plist_path" > /dev/null 2>&1; then
-                        continue
+                batch_pos="${worker_batch_pos[$idx]:-}"
+                if [[ "$batch_active" == true && -n "$batch_pos" && -f "$plist_path" && -r "$plist_path" ]]; then
+                    bundle_id="${batch_ids[$batch_pos]:-}"
+                fi
+                if [[ -z "$bundle_id" || "$bundle_id" == "missing value" ]]; then
+                    if [[ ! -f "$plist_path" || ! -r "$plist_path" ]] ||
+                        ! bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist_path" 2> /dev/null) ||
+                        [[ -z "$bundle_id" || "$bundle_id" == "missing value" ]]; then
+                        # A plist that parses and simply carries no
+                        # CFBundleIdentifier is an answer, not a failed read.
+                        # Vendor uninstallers and Steam launchers ship those, and a
+                        # bundle with no id owns no bundle-id-named leftovers, so
+                        # leaving it out of the list cannot invent an orphan.
+                        # Anything that will not parse still fails the scan closed,
+                        # because there the id may exist and simply be unreadable,
+                        # which is what would turn a live app's data into an orphan.
+                        if [[ -f "$plist_path" ]] && /usr/bin/plutil -lint "$plist_path" > /dev/null 2>&1; then
+                            idx=$((idx + 1))
+                            continue
+                        fi
+                        # An iOS wrapper whose WrappedBundle symlink is dangling has
+                        # its entire payload, plist included, missing: no identity can
+                        # be read anywhere, so like a plist that parses with no id it
+                        # cannot own bundle-id-named leftovers and skipping it invents
+                        # no orphan. Deliberately narrow: only a dangling WrappedBundle
+                        # symlink paired with no plist qualifies, so an app with a
+                        # merely unreadable Info.plist still fails the scan closed,
+                        # where the id may exist and simply be unreadable.
+                        if [[ ! -f "$plist_path" && -L "$app_path/WrappedBundle" &&
+                            ! -e "$app_path/WrappedBundle" ]]; then
+                            idx=$((idx + 1))
+                            continue
+                        fi
+                        printf '%s\n' "$app_path" >> "$scan_tmp_dir/scan_failures.list"
+                        exit 1
                     fi
-                    # An iOS wrapper whose WrappedBundle symlink is dangling has
-                    # its entire payload, plist included, missing: no identity can
-                    # be read anywhere, so like a plist that parses with no id it
-                    # cannot own bundle-id-named leftovers and skipping it invents
-                    # no orphan. Deliberately narrow: only a dangling WrappedBundle
-                    # symlink paired with no plist qualifies, so an app with a
-                    # merely unreadable Info.plist still fails the scan closed,
-                    # where the id may exist and simply be unreadable.
-                    if [[ ! -f "$plist_path" && -L "$app_path/WrappedBundle" &&
-                        ! -e "$app_path/WrappedBundle" ]]; then
-                        continue
-                    fi
-                    printf '%s\n' "$app_path" >> "$scan_tmp_dir/scan_failures.list"
-                    exit 1
                 fi
                 echo "$bundle_id"
-            done <<< "$app_paths"
+                idx=$((idx + 1))
+            done
             printf '%s: %ss\n' "$app_dir" "$((SECONDS - worker_started_at))" \
                 >> "$scan_tmp_dir/perf.list"
         ) > "$scan_tmp_dir/apps_${dir_idx}.txt" &
@@ -1484,6 +1532,10 @@ clean_orphaned_system_services() {
         "com.docker.*:/Applications/Docker.app"
         # NetBird / Wiretrustee – CLI-managed daemon (binary in /usr/local/bin)
         "netbird:/usr/local/bin/netbird"
+        # OpenCore Legacy Patcher – its .pkg installs the app under
+        # /Library/Application Support/Dortania and only symlinks it into
+        # /Applications, so the installed-app scan misses it. See #2459.
+        "com.dortania.opencore-legacy-patcher*:/Applications/OpenCore-Patcher.app|/Library/Application Support/Dortania/OpenCore-Patcher.app"
         # Intego (One, VirusBarrier, NetBarrier) – self-protecting AV whose
         # /Library/Intego tree is root-only readable; never treat its services
         # as orphans while any Intego install evidence exists. See #1188.
@@ -1846,6 +1898,19 @@ clean_orphaned_system_services() {
             fi
             return 1 # Binary exists and not in PrivilegedHelperTools, plist is healthy
         fi
+
+        # A program on /Volumes reads as missing while its disk is unplugged,
+        # which proves nothing about the service; the LaunchAgent claim check
+        # (_mole_launch_agent_path_provably_missing) keeps it for that reason,
+        # along with spellings that hide where a path leads.
+        case "$binary" in
+            */./* | */../* | */. | */.. | *//* | /.*) return 1 ;;
+        esac
+        local folded_binary=""
+        _mole_launch_agent_fold_path folded_binary "$binary"
+        case "$folded_binary" in
+            /volumes | /volumes/*) return 1 ;;
+        esac
 
         # If the binary is in a package-manager / system path, skip.
         _is_package_managed_binary "$binary" && return 1
@@ -2627,7 +2692,11 @@ _remove_verified_container_stub() {
     [[ "$metadata_plist" == "$container_dir/.com.apple.containermanagerd.metadata.plist" ]] || return 1
     [[ -f "$metadata_plist" ]] || return 1
 
-    if find "$container_dir" -mindepth 1 -maxdepth 1 ! -name ".com.apple.containermanagerd.metadata.plist" -print -quit 2> /dev/null | grep -q .; then
+    # A failed listing is unknown, not empty: keep the metadata plist.
+    local sibling_entry="" sibling_rc=0
+    sibling_entry=$(find "$container_dir" -mindepth 1 -maxdepth 1 ! -name ".com.apple.containermanagerd.metadata.plist" -print -quit 2> /dev/null) || sibling_rc=$?
+    mole_rc_signal "$sibling_rc" && return "$sibling_rc"
+    if [[ $sibling_rc -ne 0 || -n "$sibling_entry" ]]; then
         return 1
     fi
 

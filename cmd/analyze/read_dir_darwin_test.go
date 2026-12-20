@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -250,5 +252,90 @@ func TestDecodeBulkScanEntryRequiresMountStatusAndAccTimeFlag(t *testing.T) {
 	}
 	if !ctime.IsZero() {
 		t.Fatalf("countableSize access time = %v, want zero time", ctime)
+	}
+}
+
+func TestReadScanDirRetriesInterruptedOpen(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "kept.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	interrupts := 2
+	t.Cleanup(func() { openDirFn = unix.Open })
+	openDirFn = func(path string, mode int, perm uint32) (int, error) {
+		if interrupts > 0 {
+			interrupts--
+			return -1, unix.EINTR
+		}
+		return unix.Open(path, mode, perm)
+	}
+
+	entries, err := readScanDir(root)
+	if err != nil {
+		t.Fatalf("readScanDir after EINTR: %v", err)
+	}
+	if interrupts != 0 || len(entries) != 1 || entries[0].name != "kept.txt" {
+		t.Fatalf("interrupts left %d, entries %v", interrupts, entries)
+	}
+}
+
+func TestDirectoryHoldsSocketRetriesInterruptedOpen(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mole-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: filepath.Join(dir, "s")}); err != nil {
+		t.Fatal(err)
+	}
+
+	interrupts := 1
+	t.Cleanup(func() { openDirFn = unix.Open })
+	openDirFn = func(path string, mode int, perm uint32) (int, error) {
+		if interrupts > 0 {
+			interrupts--
+			return -1, unix.EINTR
+		}
+		return unix.Open(path, mode, perm)
+	}
+	if !directoryHoldsSocket(dir) || interrupts != 0 {
+		t.Fatalf("socket folder read as empty after EINTR (interrupts left %d)", interrupts)
+	}
+}
+
+func TestScanDirEntryCompactSizeAndSysFields(t *testing.T) {
+	if got := unsafe.Sizeof(scanDirEntry{}); got > 128 {
+		t.Fatalf("scanDirEntry size = %d bytes, want <= 128 bytes", got)
+	}
+
+	rec := make([]byte, 80)
+	binary.LittleEndian.PutUint32(rec[0:4], uint32(len(rec)))
+	binary.LittleEndian.PutUint32(rec[4:8], attrCmnName|attrCmnDevID|attrCmnObjType|attrCmnFileID)
+	binary.LittleEndian.PutUint32(rec[16:20], attrFileLinkCount|attrFileTotalSize|attrFileAllocSize)
+	binary.LittleEndian.PutUint32(rec[24:28], 44)
+	binary.LittleEndian.PutUint32(rec[28:32], 5)
+	binary.LittleEndian.PutUint32(rec[32:36], 7) // dev
+	binary.LittleEndian.PutUint32(rec[36:40], vtypeReg)
+	binary.LittleEndian.PutUint64(rec[40:48], 99)   // ino
+	binary.LittleEndian.PutUint32(rec[48:52], 2)    // nlink
+	binary.LittleEndian.PutUint64(rec[52:60], 1234) // totalSize
+	binary.LittleEndian.PutUint64(rec[60:68], 4096) // allocSize
+	copy(rec[68:], "a.db\x00")
+
+	entry, ok := decodeBulkScanEntry("/tmp", rec)
+	if !ok {
+		t.Fatal("decodeBulkScanEntry failed")
+	}
+	st, ok := entry.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("Sys() type = %T, want *syscall.Stat_t", entry.Sys())
+	}
+	if st.Dev != 7 || st.Ino != 99 || st.Nlink != 2 || st.Size != 1234 || st.Blocks != 8 {
+		t.Fatalf("unexpected Stat_t fields: %+v", st)
 	}
 }

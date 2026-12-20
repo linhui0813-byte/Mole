@@ -147,7 +147,7 @@ iwr -useb https://raw.githubusercontent.com/tw93/Mole/windows/quick-install.ps1 
 curl -fsSL https://raw.githubusercontent.com/tw93/Mole/linux/install.sh | bash
 ```
 
-Mole jest dystrybuowane wyłącznie przez Homebrew, to repozytorium i [mole.fit](https://mole.fit/). `molemac.com`, `moleapp.net` i `molefit.com` nie są Mole, a aplikacja na Windowsa pod adresem `mole.bluecatbot.com` to osobny projekt społeczności.
+Mole jest dystrybuowane wyłącznie przez Homebrew, to repozytorium i [mole.fit](https://mole.fit/). `molemac.com`, `moleapp.net`, `molefit.com` i `macmole.fit` nie są Mole, a aplikacja na Windowsa pod adresem `mole.bluecatbot.com` to osobny projekt społeczności.
 
 ## Bezpieczeństwo
 
@@ -326,10 +326,9 @@ Core 1  ███████████████░░░░  78.3%       F
 Core 2  ████████████░░░░░░░  62.1%       Avail   13.3 GB
 
 ▤ Disk                                   ⚡ Power
-Used    █████████████░░░░░░  67.2%       Level   ██████████████████  100%
-Free    156.3 GB                         Status  Charged
-Read    ▮▯▯▯▯  2.1 MB/s                  Health  Normal · 423 cycles
-Write   ▮▮▮▯▯  18.3 MB/s                 Temp    58°C · 1200 RPM
+INTR    ██████░░░  620G used, 306G free  Level   ██████████████████  100%
+Total   926G · APFS · 96G purgeable      Health  █████████████████░   96%
+I/O     ▮▯▯▯▯ R 2.1 · ▮▮▮▯▯ W 18.3 MB/s  AC 96W · Healthy · 423 cycles · 31°C
 
 ⇅ Network                                ▶ Processes
 Down    ▁▁█▂▁▁▁▁▁▁▁▁▇▆▅▂  0.54 MB/s      Zombies 3 · Chrome (4242) ×3
@@ -516,6 +515,8 @@ Obejrzyj [film instruktażowy o Mole](https://www.youtube.com/watch?v=UEe9-w4CcQ
 ## Wsparcie
 
 - Zakup [Mole for Mac](https://mole.fit) to najbardziej bezpośredni sposób wsparcia rozwoju Mole
+- Szukasz Mole na iPhone’a? [Yado](https://yado.house/) pozwala zwolnić miejsce na iPhonie i zarządzać nim z Maca.
+- Korzystasz z agentów kodowania na Macu? Sprawdź [Clam](https://clam.day/), natywnego klienta na Maca i telefon dla Claude, Codex i innych.
 - Jeśli Mole Ci pomogło, daj gwiazdkę, [udostępnij je](https://x.com/intent/tweet?url=https://github.com/tw93/Mole&text=Mole%20-%20Deep%20clean%20and%20optimize%20your%20Mac.) albo otwórz issue lub PR
 - Mam dwa koty, TangYuan i Coke; jeśli Mole choć trochę ułatwia Ci życie, możesz postawić im <a href="https://cats.tw93.fun?name=Mole" target="_blank">puszkę karmy 🥩</a>
 

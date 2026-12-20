@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 var nextLiveScanID atomic.Int64
@@ -25,7 +25,6 @@ type liveScanTargetKind int
 const (
 	liveScanTargetDirectory liveScanTargetKind = iota + 1
 	liveScanTargetFoldedDirectory
-	liveScanTargetHomeLibrary
 )
 
 type liveScanTarget struct {
@@ -137,6 +136,10 @@ func startLiveScanCmd(id int64, path string, publication *scanPublication, files
 }
 
 func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, []liveScanTarget, error) {
+	directory, err := readDirectoryVersion(root)
+	if err != nil {
+		return scanResult{}, nil, err
+	}
 	children, err := readScanDir(root)
 	if err != nil {
 		return scanResult{}, nil, err
@@ -146,8 +149,6 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 	}
 
 	isRootDir := root == "/"
-	home := os.Getenv("HOME")
-	isHomeDir := home != "" && root == home
 	rootDevice := scanDeviceOf(root)
 
 	entries := make([]dirEntry, 0, len(children))
@@ -158,6 +159,7 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 	state := scanComplete
 	transient := false
 	hasSharedFile := false
+	var hasOverviewIgnoredDirs bool
 
 	for i := range children {
 		child := &children[i]
@@ -187,6 +189,7 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 		}
 
 		if child.IsDir() {
+			hasOverviewIgnoredDirs = hasOverviewIgnoredDirs || overviewDuIgnoreNames[child.Name()]
 			if defaultSkipDirs[child.Name()] {
 				continue
 			}
@@ -209,9 +212,7 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 			}
 
 			targetKind := liveScanTargetDirectory
-			if isHomeDir && child.Name() == "Library" {
-				targetKind = liveScanTargetHomeLibrary
-			} else if shouldFoldDirWithPath(child.Name(), fullPath) {
+			if shouldFoldDirWithPath(child.Name(), fullPath) {
 				targetKind = liveScanTargetFoldedDirectory
 			}
 
@@ -252,7 +253,17 @@ func readLiveScanInitialEntries(root string, limiter *scanLimiter) (scanResult, 
 
 	sortDirEntriesBySize(entries)
 	largeFiles = topLargeFiles(largeFiles)
-	return scanResult{Entries: entries, TotalSize: totalSize, TotalFiles: totalFiles, LargeFiles: largeFiles, State: state, transientFailure: transient, hasSharedFiles: hasSharedFile}, targets, nil
+	return scanResult{
+		directory:              directory,
+		Entries:                entries,
+		TotalSize:              totalSize,
+		TotalFiles:             totalFiles,
+		LargeFiles:             largeFiles,
+		State:                  state,
+		transientFailure:       transient,
+		hasSharedFiles:         hasSharedFile,
+		hasOverviewIgnoredDirs: hasOverviewIgnoredDirs,
+	}, targets, nil
 }
 
 func runLiveScan(
@@ -390,13 +401,15 @@ func runLiveScan(
 		state = scanPartial
 	}
 	result := scanResult{
-		State:            state,
-		Entries:          finalEntries,
-		LargeFiles:       largeFiles,
-		TotalSize:        totalSize.Load(),
-		TotalFiles:       totalFiles.Load(),
-		hasSharedFiles:   hasSharedFiles.Load(),
-		transientFailure: transient.Load(),
+		directory:              initial.directory,
+		State:                  state,
+		Entries:                finalEntries,
+		LargeFiles:             largeFiles,
+		TotalSize:              totalSize.Load(),
+		TotalFiles:             totalFiles.Load(),
+		hasOverviewIgnoredDirs: initial.hasOverviewIgnoredDirs,
+		hasSharedFiles:         hasSharedFiles.Load(),
+		transientFailure:       transient.Load(),
 	}
 
 	stream.publish(liveScanEventMsg{id: id, path: root, kind: liveScanComplete, result: result})
@@ -467,26 +480,18 @@ func scanLiveTarget(ctx context.Context, target liveScanTarget, largeFileChan ch
 	}
 
 	switch target.kind {
-	case liveScanTargetHomeLibrary:
-		if cachePolicy == scanCacheReuse {
-			if cached, state, err := loadStoredOverviewMeasurement(target.path); err == nil && cached > 0 {
-				return scanResult{TotalSize: cached, State: state}, nil
-			}
-		}
 	case liveScanTargetFoldedDirectory:
-		size, err := getDirectorySizeFromDuWithLimiter(ctx, target.path, limiter)
+		folded, err := measureFoldedDirWithLimiter(ctx, target.path, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
 		if ctx.Err() != nil {
 			return scanResult{}, ctx.Err()
 		}
-		if size <= 0 && err != nil {
-			size, err = calculateDirSizeFastWithLimiter(ctx, target.path, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
-		} else {
-			atomic.AddInt64(bytesScanned, size)
-		}
-		if ctx.Err() != nil {
-			return scanResult{}, ctx.Err()
-		}
-		return scanResult{TotalSize: size, State: measurementState(size, err), transientFailure: isTransientFailure(err)}, nil
+		return scanResult{
+			TotalSize:        folded.size,
+			TotalFiles:       folded.files,
+			State:            measurementState(folded.size, err),
+			hasSharedFiles:   folded.hasShared,
+			transientFailure: isTransientFailure(err),
+		}, nil
 	}
 
 	if err := ctx.Err(); err != nil {

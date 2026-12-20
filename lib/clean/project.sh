@@ -3,8 +3,12 @@
 # Removes heavy project build artifacts and dependencies.
 set -euo pipefail
 
-PROJECT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CORE_LIB_DIR="$(cd "$PROJECT_LIB_DIR/../core" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+PROJECT_LIB_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
+CORE_LIB_DIR="${PROJECT_LIB_DIR%/*}/core"
 if ! command -v ensure_user_dir > /dev/null 2>&1; then
     # shellcheck disable=SC1090
     source "$CORE_LIB_DIR/common.sh"
@@ -52,6 +56,8 @@ is_project_container() {
     [[ "$basename" == "Music" ]] && return 1
     [[ "$basename" == "Pictures" ]] && return 1
     [[ "$basename" == "Public" ]] && return 1
+    mole_is_home_sync_folder_name "$basename" && return 1
+    mole_path_in_home_sync_folder "$dir" && return 1
 
     # A purge target is an artifact, never a container. A stray ~/node_modules
     # is otherwise globbed as one: every npm package ships package.json, the
@@ -162,7 +168,9 @@ write_purge_config() {
     local tmp_file
     tmp_file=$(mktemp_file "mole-purge-paths") || return 1
 
-    if ! printf '%s\n' "$header" > "$tmp_file"; then
+    # mktemp already created the file, so >| keeps an inherited noclobber
+    # (exported SHELLOPTS or BASH_ENV) from refusing the first write.
+    if ! printf '%s\n' "$header" >| "$tmp_file"; then
         rm -f "$tmp_file" 2> /dev/null || true
         return 1
     fi
@@ -480,7 +488,7 @@ is_dotnet_bin_dir() {
     # Check if parent directory has a .csproj/.fsproj/.vbproj file
     local parent_dir="${path%/*}"
     [[ -n "$parent_dir" ]] || parent_dir="/"
-    find "$parent_dir" -maxdepth 1 \( -name "*.csproj" -o -name "*.fsproj" -o -name "*.vbproj" \) 2> /dev/null | grep -q . || return 1
+    find "$parent_dir" -maxdepth 1 \( -name "*.csproj" -o -name "*.fsproj" -o -name "*.vbproj" \) 2> /dev/null | grep . > /dev/null || return 1
 
     # Check if bin directory contains Debug/ or Release/ subdirectories
     [[ -d "$path/Debug" || -d "$path/Release" ]] || return 1
@@ -524,24 +532,86 @@ is_protected_vendor_dir() {
 # Returns 0 when authored content is present, 1 when the walk completed and
 # found none, 2 when a probe timed out or failed; signals propagate. A 2 is not evidence either
 # way: callers keep the candidate but must say so instead of dropping it.
+# Return 0 if node_modules has a matching readable lockfile and package-manager
+# install record (setting _PURGE_NODE_MARKER_OUT), 1 otherwise.
+_purge_node_modules_marker() {
+    local path="${1%/}" project="" pair lock record
+    _PURGE_NODE_MARKER_OUT=""
+    project="${path%/*}"
+    [[ -f "$project/package.json" && -r "$project/package.json" && ! -L "$project/package.json" ]] || return 1
+    for pair in 'package-lock.json:.package-lock.json' 'npm-shrinkwrap.json:.package-lock.json' 'pnpm-lock.yaml:.modules.yaml' 'yarn.lock:.yarn-integrity' 'yarn.lock:.yarn-state.yml'; do
+        lock="${pair%%:*}"
+        record="${pair#*:}"
+        if [[ -f "$project/$lock" && -r "$project/$lock" && ! -L "$project/$lock" &&
+            -f "$path/$record" && -r "$path/$record" && ! -L "$path/$record" ]]; then
+            _PURGE_NODE_MARKER_OUT="$path/$record"
+            return 0
+        fi
+    done
+    return 1
+}
+
 purge_artifact_has_authored_content() {
     local path="${1%/}"
     local deadline="${2:-}"
     local probe_timeout=""
     [[ -d "$path" ]] || return 1
-    # A configured root can cross a symlink before reaching the candidate.
-    path=$(cd "$path" 2> /dev/null && /bin/pwd -P) || return 2
+    if [[ "${_PURGE_RESOLVED_INPUT:-}" == "$path" && -n "${_PURGE_RESOLVED_PHYSICAL:-}" ]]; then
+        path="$_PURGE_RESOLVED_PHYSICAL"
+    else
+        # A configured root can cross a symlink before reaching the candidate.
+        path=$(cd "$path" 2> /dev/null && /bin/pwd -P) || return 2
+    fi
+    # A package manifest at the candidate's own top level is treated as
+    # authored content, even when the folder is named build or target and is
+    # not in Git yet. It is evidence to keep, not proof of a source root: an
+    # output folder that does hold one of these files is kept, not removed.
+    # A linked manifest counts without being followed, like the walk below.
+    local manifest
+    for manifest in Cargo.toml go.mod pom.xml build.gradle build.gradle.kts Package.swift pyproject.toml; do
+        [[ ! -L "$path/$manifest" && ! -f "$path/$manifest" ]] || return 0
+    done
     local evidence=""
     # Do not follow links or read key contents. This walks the whole artifact
     # when nothing matches, so it takes the tree-walk budget, not the
     # command-probe one.
     probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 2
     local probe_rc=0
-    evidence=$(run_with_timeout "$probe_timeout" /usr/bin/find "$path" \
-        \( -name .git -o -name '*-keypair.json' \) -print -quit 2> /dev/null) || probe_rc=$?
+    local node_marker="${_PURGE_CHECK_NODE_MARKER:-}"
+    if [[ -n "$node_marker" ]]; then
+        # Merge authored-content and post-install edit checks into one tree walk.
+        # Avoid -prune on the four disposable tool caches so nested .git
+        # directories or keypairs inside them are still caught, while excluding
+        # files under those caches from the -newer predicate.
+        local find_path="$path"
+        find_path="${find_path//\\/\\\\}"
+        find_path="${find_path//\*/\\*}"
+        find_path="${find_path//\?/\\?}"
+        find_path="${find_path//\[/\\[}"
+        evidence=$(run_with_timeout "$probe_timeout" /usr/bin/find "$path" \
+            \( -name .git -o -name '*-keypair.json' \) -print -quit -o \
+            -type f ! -name '.DS_Store' -newer "$node_marker" \
+            ! -path "$find_path/.cache/*" ! -path "$find_path/.vite/*" \
+            ! -path "$find_path/.vite-temp/*" ! -path "$find_path/.vitest-cache/*" \
+            -print -quit 2> /dev/null) || probe_rc=$?
+    else
+        evidence=$(run_with_timeout "$probe_timeout" /usr/bin/find "$path" \
+            \( -name .git -o -name '*-keypair.json' \) -print -quit 2> /dev/null) || probe_rc=$?
+    fi
     [[ $probe_rc -le 128 ]] || return "$probe_rc"
     [[ $probe_rc -eq 0 ]] || return 2
-    [[ -z "$evidence" ]] || return 0
+    if [[ -n "$evidence" ]]; then
+        local evidence_base="${evidence##*/}"
+        if [[ "$evidence_base" == ".git" || "$evidence_base" == *-keypair.json ]]; then
+            return 0
+        fi
+        # Matched a post-install edit under node_modules. Defer protection to
+        # purge_node_modules_is_protected so in_use/launch_agent can still set
+        # PURGE_PROTECTION_REASON first.
+        _PURGE_NODE_MODULES_NEWER_DIRTY="$path"
+        return 1
+    fi
+    [[ -z "$node_marker" ]] || _PURGE_NODE_MODULES_NEWER_CLEAN="$path"
 
     local tracked_rc=0
     mole_path_has_git_tracked_files "$path" "$deadline" || tracked_rc=$?
@@ -585,15 +655,22 @@ _purge_lsof_path_form() {
 # spelled through its macOS alias, and a non-ASCII name in the other Unicode form
 # than the disk. lsof reports the disk's spelling, so only this probe needs them.
 _purge_path_regex() {
-    local regex="" path spelling conversion form
+    local regex="" path spelling conversion form escaped
+    local LC_ALL=C
     for path in "$@"; do
         for spelling in "$path" "${path#/private}"; do
             case "$spelling" in
                 /tmp | /tmp/* | /var | /var/* | /etc | /etc/* | "$path") ;;
                 *) continue ;;
             esac
-            regex+="${regex:+|}$(_mole_regex_escape "$spelling")"
-            [[ -n "$(LC_ALL=C printf '%s' "$spelling" | LC_ALL=C /usr/bin/tr -d ' -~')" ]] || continue
+            case "$spelling" in
+                *'['* | *']'* | *'('* | *')'* | *'{'* | *'}'* | *'.'* | *'^'* | *'$'* | *'*'* | *'+'* | *'?'* | *'|'* | *\\*)
+                    escaped=$(_mole_regex_escape "$spelling")
+                    ;;
+                *) escaped="$spelling" ;;
+            esac
+            regex+="${regex:+|}$escaped"
+            [[ "$spelling" == *[!\ -~]* ]] || continue
             for conversion in "UTF-8-MAC UTF-8" "UTF-8 UTF-8-MAC"; do
                 form=$(printf '%s' "$spelling" | /usr/bin/iconv -f "${conversion% *}" -t "${conversion#* }" 2> /dev/null) || continue
                 [[ -z "$form" || "$form" == "$spelling" ]] || regex+="|$(_mole_regex_escape "$form")"
@@ -698,7 +775,7 @@ _purge_open_listing() {
     # stderr stays apart: merged into a pipe it can split a name line in two.
     listing=$(cd / && run_with_timeout "$probe_timeout" /usr/sbin/lsof -nP -a -u "$(id -u)" -Fn 2> "$error_file") || rc=$?
     returned_second="$SECONDS"
-    if [[ -s "$error_file" ]]; then
+    if _mole_lsof_stderr_has_error "$error_file"; then
         rm -f "$error_file" # SAFE: mktemp file this function created
         [[ $rc -le 128 ]] || return "$rc"
         return 2 # A warning means some processes went unseen.
@@ -750,33 +827,33 @@ purge_node_project_running() {
 # installed files from later local edits. An incomplete probe is not proof.
 # This is independent of the existing seven-day activity/selection policy.
 purge_node_modules_is_protected() {
-    local path="$1" deadline="${2:-}" project marker="" pair lock record
+    local path="$1" deadline="${2:-}" project marker=""
     local evidence probe_timeout rc=0
-    path=$(cd "$path" 2> /dev/null && /bin/pwd -P) || return 2
+    if [[ "${_PURGE_RESOLVED_INPUT:-}" == "$path" && -n "${_PURGE_RESOLVED_PHYSICAL:-}" ]]; then
+        path="$_PURGE_RESOLVED_PHYSICAL"
+    else
+        path=$(cd "$path" 2> /dev/null && /bin/pwd -P) || return 2
+    fi
+    _purge_node_modules_marker "$path" || return 0
+    marker="$_PURGE_NODE_MARKER_OUT"
     project="${path%/*}"
-    [[ -f "$project/package.json" && -r "$project/package.json" && ! -L "$project/package.json" ]] || return 0
-    for pair in 'package-lock.json:.package-lock.json' 'npm-shrinkwrap.json:.package-lock.json' 'pnpm-lock.yaml:.modules.yaml' 'yarn.lock:.yarn-integrity' 'yarn.lock:.yarn-state.yml'; do
-        lock="${pair%%:*}"
-        record="${pair#*:}"
-        if [[ -f "$project/$lock" && -r "$project/$lock" && ! -L "$project/$lock" &&
-            -f "$path/$record" && -r "$path/$record" && ! -L "$path/$record" ]]; then
-            marker="$path/$record"
-            break
-        fi
-    done
-    [[ -n "$marker" ]] || return 0
-    probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 2
-    # Finder view metadata and the tool caches kept at the top of node_modules
-    # are not package edits: .cache, Vite's cacheDir .vite (vitest keeps its
-    # results there), Vite's bundled configs in .vite-temp, and vitest's module
-    # cache .vitest-cache. Running the tests once must not keep the folder.
-    evidence=$(run_with_timeout "$probe_timeout" /usr/bin/find "$path" \
-        -type d \( -path "$path/.cache" -o -path "$path/.vite" -o -path "$path/.vite-temp" \
-        -o -path "$path/.vitest-cache" \) -prune -o -type f ! -name '.DS_Store' \
-        -newer "$marker" -print -quit 2> /dev/null) || rc=$?
-    [[ $rc -le 128 ]] || return "$rc"
-    [[ $rc -eq 0 ]] || return 2
-    [[ -z "$evidence" ]] || return 0
+    if [[ "${_PURGE_NODE_MODULES_NEWER_DIRTY:-}" == "$path" ]]; then
+        return 0
+    fi
+    if [[ "${_PURGE_NODE_MODULES_NEWER_CLEAN:-}" != "$path" ]]; then
+        probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 2
+        # Finder view metadata and the tool caches kept at the top of node_modules
+        # are not package edits: .cache, Vite's cacheDir .vite (vitest keeps its
+        # results there), Vite's bundled configs in .vite-temp, and vitest's module
+        # cache .vitest-cache. Running the tests once must not keep the folder.
+        evidence=$(run_with_timeout "$probe_timeout" /usr/bin/find "$path" \
+            -type d \( -path "$path/.cache" -o -path "$path/.vite" -o -path "$path/.vite-temp" \
+            -o -path "$path/.vitest-cache" \) -prune -o -type f ! -name '.DS_Store' \
+            -newer "$marker" -print -quit 2> /dev/null) || rc=$?
+        [[ $rc -le 128 ]] || return "$rc"
+        [[ $rc -eq 0 ]] || return 2
+        [[ -z "$evidence" ]] || return 0
+    fi
     purge_node_project_running "$project" "$deadline"
 }
 
@@ -1055,7 +1132,36 @@ _purge_take_launch_agent_snapshots() {
             _PURGE_LAUNCH_AGENT_SNAPSHOT_STATE="error"
             break
         fi
-        [[ -f "$plist" && -r "$plist" ]] || continue
+        if [[ ! -f "$plist" ]]; then
+            # Distinguish a dangling/loop symlink or non-regular entry (launchd
+            # cannot load those) from a symlink into an unsearchable folder
+            # (EACCES/EPERM), which must fail closed.
+            if [[ -L "$plist" ]]; then
+                local stat_out="" stat_rc=0
+                stat_out=$(LC_ALL=C /usr/bin/stat -L -f '%HT' "$plist" 2>&1) || stat_rc=$?
+                if [[ $stat_rc -ne 0 ]]; then
+                    case "$stat_out" in
+                        *"No such file or directory"* | *"Not a directory"* | *"Too many levels of symbolic links"*)
+                            continue
+                            ;;
+                        *)
+                            _PURGE_LAUNCH_AGENT_SNAPSHOT_STATE="error"
+                            break
+                            ;;
+                    esac
+                elif [[ "$stat_out" == "Regular File" ]]; then
+                    _PURGE_LAUNCH_AGENT_SNAPSHOT_STATE="error"
+                    break
+                fi
+            fi
+            continue
+        fi
+        if [[ ! -r "$plist" ]]; then
+            # An unreadable LaunchAgent plist (e.g. root-owned 0600) may still
+            # reference a project folder; fail closed rather than skipping it.
+            _PURGE_LAUNCH_AGENT_SNAPSHOT_STATE="error"
+            break
+        fi
         extract_rc=0
         extracted=$(_purge_extract_launch_agent_paths "$plist" "$deadline") || extract_rc=$?
         if mole_rc_signal "$extract_rc"; then
@@ -1130,7 +1236,11 @@ purge_artifact_launch_agent_protected() {
     [[ "$_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE" == "ok" ]] || return 2
 
     local physical_artifact="" ref=""
-    physical_artifact=$(_purge_canonicalize_existing_path "$artifact") || physical_artifact="$artifact"
+    if [[ "${_PURGE_RESOLVED_INPUT:-}" == "$artifact" && -n "${_PURGE_RESOLVED_PHYSICAL:-}" ]]; then
+        physical_artifact="$_PURGE_RESOLVED_PHYSICAL"
+    else
+        physical_artifact=$(_purge_canonicalize_existing_path "$artifact") || physical_artifact="$artifact"
+    fi
 
     if [[ -n "$_PURGE_LAUNCH_AGENT_DIRECT_SNAPSHOT" ]]; then
         while IFS= read -r ref; do
@@ -1383,6 +1493,23 @@ is_protected_purge_artifact() {
 
     PURGE_PROTECTION_UNVERIFIED=false
     PURGE_PROTECTION_REASON=""
+    # Never offer an artifact that safe_remove's shared path guard will always
+    # refuse (for example __pycache__ inside a repo's .claude/skills/ tree).
+    if declare -f should_protect_path > /dev/null 2>&1 && should_protect_path "$path"; then
+        return 0
+    fi
+    local physical_path="$path" in_use_rc=0
+    local _PURGE_CHECK_NODE_MARKER="" _PURGE_NODE_MODULES_NEWER_CLEAN="" _PURGE_NODE_MODULES_NEWER_DIRTY=""
+    local _PURGE_RESOLVED_INPUT="" _PURGE_RESOLVED_PHYSICAL=""
+    if physical_path=$(cd "$path" 2> /dev/null && /bin/pwd -P); then
+        _PURGE_RESOLVED_INPUT="$path"
+        _PURGE_RESOLVED_PHYSICAL="$physical_path"
+        if [[ "$base" == "node_modules" ]] && _purge_node_modules_marker "$physical_path"; then
+            _PURGE_CHECK_NODE_MARKER="$_PURGE_NODE_MARKER_OUT"
+        fi
+    else
+        physical_path="$path"
+    fi
     local authored_rc=0
     purge_artifact_has_authored_content "$path" "$deadline" || authored_rc=$?
     [[ $authored_rc -le 128 ]] || return "$authored_rc"
@@ -1392,8 +1519,11 @@ is_protected_purge_artifact() {
     fi
     [[ $authored_rc -ne 0 ]] || return 0
 
-    local physical_path="$path" in_use_rc=0
-    physical_path=$(cd "$path" 2> /dev/null && /bin/pwd -P) || physical_path="$path"
+    if [[ "$physical_path" != "$path" ]] && declare -f should_protect_path > /dev/null 2>&1 && should_protect_path "$physical_path"; then
+        return 0
+    fi
+    _PURGE_RESOLVED_INPUT="$physical_path"
+    _PURGE_RESOLVED_PHYSICAL="$physical_path"
     purge_artifact_in_use "$physical_path" "$deadline" || in_use_rc=$?
     [[ $in_use_rc -le 128 ]] || return "$in_use_rc"
     if [[ $in_use_rc -eq 2 ]]; then
@@ -1420,7 +1550,7 @@ is_protected_purge_artifact() {
     case "$base" in
         node_modules)
             local node_rc=0
-            purge_node_modules_is_protected "$path" "$deadline" || node_rc=$?
+            purge_node_modules_is_protected "$physical_path" "$deadline" || node_rc=$?
             [[ $node_rc -le 128 ]] || return "$node_rc"
             if [[ $node_rc -eq 2 ]]; then
                 PURGE_PROTECTION_UNVERIFIED=true
@@ -2905,7 +3035,8 @@ confirm_purge_cleanup() {
 
 # Main cleanup function - scans and prompts user to select artifacts to clean.
 # Normal outcomes return zero; the command renders the outcome and maps incomplete
-# work to failure. Signals and deletion-phase timeouts stop the run immediately.
+# work to failure. A signal stops the run immediately; a timeout in the delete
+# loop ends only the artifact it hit.
 # PURGE_RUN_OUTCOME: completed, incomplete, no_candidates, cancelled, scan_failed.
 clean_project_artifacts() {
     if [[ ! -t 0 && "${MOLE_DRY_RUN:-0}" != "1" && "${MOLE_PURGE_YES:-0}" != "1" ]]; then
@@ -3329,8 +3460,8 @@ clean_project_artifacts() {
         if is_path_whitelisted "$item"; then
             continue
         fi
-        # A glob entry gives children no inheritance, so an entry on the scratch
-        # root has to be asked for the outputs decomposed from it.
+        # Also check the SwiftPM scratch root (and parent root for index-build)
+        # so decomposed outputs stay protected even if only the root matches.
         if is_swiftpm_build_output_artifact "$item"; then
             local swiftpm_scratch="${item%/*}"
             is_path_whitelisted "$swiftpm_scratch" && continue
@@ -3525,6 +3656,8 @@ clean_project_artifacts() {
         fi
         register_temp_file "$activity_temp"
         _activity_tmpfiles+=("$activity_temp")
+        # Scratch creation can finish after the owner receives cancellation.
+        [[ $_activity_interrupt_status -ge 128 ]] && break
         (
             _PURGE_ACTIVITY_STATE="uncertain"
             _PURGE_ACTIVITY_MTIME=""
@@ -3671,6 +3804,8 @@ clean_project_artifacts() {
         _stmp=$(mktemp)
         register_temp_file "$_stmp"
         _size_tmpfiles+=("$_stmp")
+        # Scratch creation can finish after the owner receives cancellation.
+        [[ $_size_interrupt_status -ge 128 ]] && break
         if [[ $SECONDS -ge $_size_deadline ]]; then
             printf 'TIMEOUT\n' > "$_stmp"
             continue
@@ -3692,10 +3827,12 @@ clean_project_artifacts() {
     _restore_purge_size_traps
 
     if [[ $_size_interrupt_status -ge 128 ]]; then
+        _cleanup_purge_size_workers
         local interrupted_size_temp
         for interrupted_size_temp in "${_size_tmpfiles[@]+"${_size_tmpfiles[@]}"}"; do
             rm -f "$interrupted_size_temp" 2> /dev/null || true # SAFE: exact scratch file created by mktemp above
         done
+        PURGE_RUN_OUTCOME="cancelled"
         if [[ -t 1 ]]; then
             stop_inline_spinner
         fi
@@ -4144,10 +4281,15 @@ clean_project_artifacts() {
         fi
         local activity_status=0
         purge_target_activity_still_safe "$item_path" "${item_activity_states[idx]:-uncertain}" || activity_status=$?
-        if mole_rc_timeout_or_signal "$activity_status"; then
+        if [[ $activity_status -ge 128 ]]; then
             PURGE_RUN_OUTCOME="cancelled"
             echo "$cleaned_count" > "$stats_dir/purge_count"
             return "$activity_status"
+        fi
+        # A timeout is not an interrupt: keep this artifact, go on with the rest.
+        if mole_rc_timeout "$activity_status"; then
+            echo -e "${YELLOW}${ICON_WARNING}${NC} Skipped $display_item_path (activity check timed out; re-run mo purge to review it again)"
+            continue
         fi
         if [[ $activity_status -ne 0 ]]; then
             echo -e "${YELLOW}${ICON_WARNING}${NC} Skipped $display_item_path (activity changed after review)"
@@ -4171,6 +4313,7 @@ clean_project_artifacts() {
             local _MOLE_PURGE_FINAL_EXPECTED_PARENT_ID="$expected_parent_id"
             local _MOLE_PURGE_FINAL_EXPECTED_TARGET_ID="$expected_target_id"
             local _MOLE_SAFE_REMOVE_FINAL_GUARD="_mole_purge_final_remove_guard"
+            local removal_timeouts_before="${MOLE_CLEAN_REMOVAL_TIMEOUTS:-0}"
             if safe_remove "$item_path" true "$size_kb" "" \
                 "$expected_parent" "$expected_parent_id" "$expected_target_id"; then
                 if [[ "$dry_run_mode" == "1" || ! -e "$item_path" ]]; then
@@ -4185,15 +4328,19 @@ clean_project_artifacts() {
                 fi
             else
                 local removal_status=$?
-                if mole_rc_timeout_or_signal "$removal_status"; then
+                if [[ -t 1 ]]; then
+                    stop_inline_spinner
+                fi
+                if [[ $removal_status -ge 128 ]]; then
                     PURGE_RUN_OUTCOME="cancelled"
                     echo "$cleaned_count" > "$stats_dir/purge_count"
-                    if [[ -t 1 ]]; then
-                        stop_inline_spinner
-                    fi
                     return "$removal_status"
                 fi
-                if [[ "${PURGE_PROTECTION_REASON:-}" == "in_use" ]]; then
+                # Only an rm that ran out of time raises this counter; a final
+                # check that timed out removed nothing and is reported below.
+                if [[ ${MOLE_CLEAN_REMOVAL_TIMEOUTS:-0} -gt $removal_timeouts_before ]]; then
+                    echo -e "${YELLOW}${ICON_WARNING}${NC} Could not finish removing $display_item_path (stopped after ${MOLE_TIMEOUT_DISK_VERIFY_SEC}s, may be partly removed; delete the rest by hand)"
+                elif [[ "${PURGE_PROTECTION_REASON:-}" == "in_use" ]]; then
                     echo -e "${YELLOW}${ICON_WARNING}${NC} Skipped $display_item_path (in use; stop what has it open, then run mo purge again)"
                 elif [[ "${PURGE_PROTECTION_REASON:-}" == "launch_agent" ]]; then
                     echo -e "${YELLOW}${ICON_WARNING}${NC} Skipped $display_item_path (referenced by a LaunchAgent; unload or update the plist, then run mo purge again)"

@@ -2,6 +2,16 @@
 # Personal-data choices refine an already discovered and protected uninstall plan.
 
 _uninstall_disposable_leftover() {
+    # Finder alias files in /Applications or ~/Applications pointing inside the
+    # deleted app bundle are app leftovers, not personal data.
+    if [[ -f "$1" && ! -L "$1" && "${1##*/}" == *.[aA][pP][pP] ]]; then
+        local sys_apps_dir
+        sys_apps_dir=$(mole_test_path_override MOLE_UNINSTALL_SYSTEM_APPS_DIR /Applications)
+        if _mole_path_is_immediate_child_of "$1" "$sys_apps_dir" ||
+            _mole_path_is_immediate_child_of "$1" "$HOME/Applications"; then
+            return 0
+        fi
+    fi
     case "$1" in
         # Data that only lives under Caches: Spotify offline music, Raycast
         # clipboard-history images, Mullvad Browser's profile root, Buzz's
@@ -24,7 +34,8 @@ _uninstall_disposable_leftover() {
 # libraries that sit inside one app's data root stay unselected too: CrossOver
 # and Whisky bottles hold installed Windows games, OpenEmu holds ROMs and saves.
 # So do virtual machine libraries: the UTM container and VirtualBuddy's
-# Application Support folder hold the VM disks.
+# Application Support folder hold the VM disks. LM Studio 0.3.5 and earlier
+# kept its whole home, models, presets and chats, in ~/.cache/lm-studio.
 _uninstall_data_preselect_holdback() {
     local path home
     mole_ascii_lowercase path "$1"
@@ -34,7 +45,8 @@ _uninstall_data_preselect_holdback() {
         "$home/library/containers/com.isaacmarovitz.whisky" | \
             "$home/library/containers/com.isaacmarovitz.whisky/"* | \
             "$home/library/containers/com.utmapp.utm" | \
-            "$home/library/containers/com.utmapp.utm/"*)
+            "$home/library/containers/com.utmapp.utm/"* | \
+            "$home/.cache/lm-studio" | "$home/.cache/lm-studio/"*)
             return 0
             ;;
     esac
@@ -58,6 +70,7 @@ _uninstall_data_preselect_holdback() {
             "$support/chromium" | "$support/chromium/"* | \
             "$support/vivaldi" | "$support/vivaldi/"* | \
             "$support/arc" | "$support/arc/"* | \
+            "$support/dia" | "$support/dia/"* | \
             "$support/firefox" | "$support/firefox/"* | \
             "$support/zen" | "$support/zen/"* | \
             "$support/orion" | "$support/orion/"* | \

@@ -2,7 +2,11 @@
 # Cache Cleanup Module
 set -euo pipefail
 
-_MOLE_CACHES_MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_MOLE_CACHES_MODULE_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 _MOLE_CACHES_MODULE_PATH="$_MOLE_CACHES_MODULE_DIR/${BASH_SOURCE[0]##*/}"
 # shellcheck disable=SC1091
 source "$_MOLE_CACHES_MODULE_DIR/purge_shared.sh"
@@ -122,6 +126,7 @@ clean_service_worker_cache() {
     local cleaned_count=0
     local protected_count=0
     local guard_stopped=false
+    local sw_origin_index="" sw_origin_hosts="" sw_origin_unread=false
     while IFS= read -r cache_dir; do
         [[ ! -d "$cache_dir" ]] && continue
         [[ "$cache_dir" == "$cache_path/"* ]] || return 1
@@ -130,20 +135,42 @@ clean_service_worker_cache() {
             return 124
         fi
 
-        # Extract a best-effort domain name from cache folder.
+        # Chromium names these folders by origin hash and cache UUID, so the
+        # folder name holds no domain; the origin is recorded in the index.txt
+        # beside the cache folders. Check every host that index names, then
+        # the folder name for layouts that carry the domain there.
+        local origin_index="${cache_dir%/*}/index.txt"
+        if [[ "$origin_index" != "$sw_origin_index" ]]; then
+            sw_origin_index="$origin_index"
+            sw_origin_hosts=""
+            sw_origin_unread=false
+            if [[ -f "$origin_index" && ! -L "$origin_index" ]]; then
+                local index_rc=0
+                sw_origin_hosts=$(LC_ALL=C grep -aoE 'https?://[A-Za-z0-9.-]+' \
+                    "$origin_index" 2> /dev/null) || index_rc=$?
+                # grep exits 1 when the index names no URL. Any other failure
+                # leaves the origin unknown, which keeps its caches.
+                [[ $index_rc -le 1 ]] || sw_origin_unread=true
+            fi
+        fi
         local domain=""
         domain=$(basename "$cache_dir" | grep -oE '[a-zA-Z0-9][-a-zA-Z0-9]*\.[a-zA-Z]{2,}' | head -1 || echo "")
-        local is_protected=false
-        for protected_domain in "${PROTECTED_SW_DOMAINS[@]}"; do
-            if [[ "$domain" == *"$protected_domain"* ]]; then
-                is_protected=true
-                protected_count=$((protected_count + 1))
-                break
-            fi
-        done
-        # Service Worker cache dirs are keyed by origin hash, so they never
-        # match PROTECTED_SW_DOMAINS even when the user added Chrome SW paths
-        # to their whitelist. Honor the whitelist explicitly, otherwise MV3
+        local is_protected="$sw_origin_unread"
+        local sw_host
+        while [[ "$is_protected" == "false" ]] && IFS= read -r sw_host; do
+            sw_host="${sw_host#*://}"
+            [[ -n "$sw_host" ]] || continue
+            for protected_domain in "${PROTECTED_SW_DOMAINS[@]}"; do
+                if [[ "$sw_host" == *"$protected_domain"* ]]; then
+                    is_protected=true
+                    break 2
+                fi
+            done
+        done <<< "$sw_origin_hosts"$'\n'"$domain"
+        [[ "$is_protected" == "true" ]] && protected_count=$((protected_count + 1))
+        # An extension worker's origin is chrome-extension://<id>, which is no
+        # domain on PROTECTED_SW_DOMAINS, even when the user added Chrome SW
+        # paths to their whitelist. Honor the whitelist explicitly, otherwise MV3
         # extensions lose their registered workers mid-session. See #724.
         if [[ "$is_protected" == "false" ]] && is_path_whitelisted "$cache_dir"; then
             is_protected=true
@@ -263,7 +290,7 @@ project_cache_has_indicators() {
     done
     find_args+=(")" "-print" "-quit")
 
-    run_with_timeout "$indicator_timeout" find "${find_args[@]}" 2> /dev/null | grep -q .
+    run_with_timeout "$indicator_timeout" find "${find_args[@]}" 2> /dev/null | grep . > /dev/null
 }
 
 # Discover candidate project roots without scanning the whole home directory.
@@ -306,7 +333,7 @@ discover_project_cache_roots() {
 
     if [[ "$configured" == "false" ]]; then
         for root in "${MOLE_PURGE_DEFAULT_SEARCH_PATHS[@]}"; do
-            [[ -d "$root" ]] && roots+=("$root")
+            [[ -d "$root" ]] && roots+=("$(mole_resolve_path_case_only "$root")")
         done
 
         local _indicator_tmp
@@ -332,6 +359,8 @@ discover_project_cache_roots() {
                     continue
                     ;;
             esac
+            mole_is_home_sync_folder_name "$base" && continue
+            mole_path_in_home_sync_folder "$dir" && continue
 
             (project_cache_has_indicators "$dir" 5 && echo "$dir" >> "$_indicator_tmp") < /dev/null &
             _indicator_pids+=($!)
@@ -1033,6 +1062,96 @@ flush_python_group_if_needed() {
     clean_python_bytecode_cache_group "$group_root" "${group_dirs[@]}"
 }
 
+# Flutter and Next.js caches print one row per repository, so a checkout with a
+# hundred packages reads as one line (#2506). Queue the paths under a row key,
+# "<label> · <name><TAB><owner>": the nearest repository, or the package folder
+# outside one. A repository that holds HOME (dotfiles) owns no project row. Both
+# arrays belong to the caller, _project_cache_clean_repository_rows.
+_project_cache_queue_row() {
+    local label="$1" package_dir="$2"
+    shift 2
+    local owner="$package_dir" path
+    if mole_find_git_repo_root "$package_dir" && [[ "${HOME%/}/" != "${MOLE_GIT_REPO_ROOT%/}"/* ]]; then
+        owner="$MOLE_GIT_REPO_ROOT"
+    fi
+    for path in "$@"; do
+        queued_row_keys+=("$label · ${owner##*/}"$'\t'"$owner")
+        queued_row_paths+=("$path")
+    done
+}
+
+# Clean each queued row in one call. Siblings sort between a repository and its
+# packages (shop, shop-admin, shop/app), so a row is picked out of the whole
+# queue, not cut from a run of neighbors. Every path is still checked again
+# right before it is removed, and a refused one does not stop its row.
+_project_cache_clean_queued_rows() {
+    local row_key index
+    while [[ ${#queued_row_keys[@]} -gt 0 ]]; do
+        local -a row_paths=()
+        # Unset entries leave gaps, so the first one left is not always 0.
+        for index in "${!queued_row_keys[@]}"; do
+            row_key="${queued_row_keys[$index]}"
+            break
+        done
+        for index in "${!queued_row_keys[@]}"; do
+            [[ "${queued_row_keys[$index]}" == "$row_key" ]] || continue
+            row_paths+=("${queued_row_paths[$index]}")
+            unset 'queued_row_keys[index]' 'queued_row_paths[index]'
+        done
+        clean_project_cache_target "${row_paths[@]}" "${row_key%%$'\t'*}" || return $?
+    done
+}
+
+# Queue every Flutter and Next.js cache in the matches, then clean the rows.
+_project_cache_clean_repository_rows() {
+    local matches_file="$1"
+    local next_children_file="$2"
+
+    local -a queued_row_keys=() queued_row_paths=()
+    local record_root=""
+    local cache_dir=""
+    while IFS=$'\t' read -r record_root cache_dir; do
+        [[ -n "$record_root" && -n "$cache_dir" ]] || continue
+        case "${cache_dir##*/}" in
+            ".next")
+                _project_cache_list_next_children "$cache_dir" "$next_children_file" || return $?
+                local -a next_children=()
+                local next_child
+                while IFS= read -r -d '' next_child; do
+                    next_children+=("$next_child")
+                done < "$next_children_file"
+                if [[ ${#next_children[@]} -gt 0 ]]; then
+                    _project_cache_queue_row "Next.js build cache" "${cache_dir%/*}" "${next_children[@]}"
+                fi
+                ;;
+            ".dart_tool")
+                [[ -d "$cache_dir" ]] || continue
+                # build/ counts as Flutter output only beside a .dart_tool,
+                # so one that Git tracks or cannot answer for leaves it
+                # alone. A .dart_tool kept for another reason (a whitelist
+                # entry, a nested repository) says nothing about build/,
+                # which passes its own checks below.
+                local tracked_rc=0
+                project_cache_has_tracked_files "$cache_dir" || tracked_rc=$?
+                [[ $tracked_rc -le 128 ]] || return "$tracked_rc"
+                [[ $tracked_rc -ne 0 ]] || continue
+                _project_cache_queue_row "Flutter build cache" "${cache_dir%/*}" "$cache_dir"
+                local build_dir="${cache_dir%/*}/build"
+                if [[ -d "$build_dir" ]]; then
+                    local nested_rc=0
+                    _project_cache_holds_nested_repo "$build_dir" || nested_rc=$?
+                    [[ $nested_rc -gt 128 ]] && return "$nested_rc"
+                    if [[ $nested_rc -eq 1 ]]; then
+                        _project_cache_queue_row "Flutter build cache" "${cache_dir%/*}" "$build_dir"
+                    fi
+                fi
+                ;;
+        esac
+    done < <(LC_ALL=C sort -u "$matches_file" 2> /dev/null)
+
+    _project_cache_clean_queued_rows
+}
+
 process_project_cache_matches() {
     local matches_file="$1"
     [[ -f "$matches_file" ]] || return 0
@@ -1066,6 +1185,10 @@ _process_project_cache_matches_indexed() {
     local matches_file="$1"
     local next_children_file="$2"
 
+    # Rows first: a Python size timeout cancels the run, and it must not keep
+    # the Flutter and Next.js caches found before it.
+    _project_cache_clean_repository_rows "$matches_file" "$next_children_file" || return $?
+
     local current_python_root=""
     local -a current_python_dirs=()
     local record_root=""
@@ -1073,19 +1196,10 @@ _process_project_cache_matches_indexed() {
     while IFS=$'\t' read -r record_root cache_dir; do
         [[ -n "$record_root" && -n "$cache_dir" ]] || continue
         case "${cache_dir##*/}" in
-            ".next")
+            ".next" | ".dart_tool")
                 flush_python_group_if_needed "$current_python_root" current_python_dirs || return $?
                 current_python_root=""
                 current_python_dirs=()
-                _project_cache_list_next_children "$cache_dir" "$next_children_file" || return $?
-                local -a next_children=()
-                local next_child
-                while IFS= read -r -d '' next_child; do
-                    next_children+=("$next_child")
-                done < "$next_children_file"
-                if [[ ${#next_children[@]} -gt 0 ]]; then
-                    clean_project_cache_target "${next_children[@]}" "Next.js build cache" || return $?
-                fi
                 ;;
             "__pycache__")
                 if [[ "$record_root" != "$current_python_root" && ${#current_python_dirs[@]} -gt 0 ]]; then
@@ -1094,32 +1208,6 @@ _process_project_cache_matches_indexed() {
                 fi
                 current_python_root="$record_root"
                 [[ -d "$cache_dir" ]] && current_python_dirs+=("$cache_dir")
-                ;;
-            ".dart_tool")
-                flush_python_group_if_needed "$current_python_root" current_python_dirs || return $?
-                current_python_root=""
-                current_python_dirs=()
-                if [[ -d "$cache_dir" ]]; then
-                    # build/ counts as Flutter output only beside a .dart_tool,
-                    # so one that Git tracks or cannot answer for leaves it
-                    # alone. A .dart_tool kept for another reason (a whitelist
-                    # entry, a nested repository) says nothing about build/,
-                    # which passes its own checks below.
-                    local tracked_rc=0
-                    project_cache_has_tracked_files "$cache_dir" || tracked_rc=$?
-                    [[ $tracked_rc -le 128 ]] || return "$tracked_rc"
-                    [[ $tracked_rc -ne 0 ]] || continue
-                    clean_project_cache_target "$cache_dir" "Flutter build cache (.dart_tool)" || return $?
-                    local build_dir="$(dirname "$cache_dir")/build"
-                    if [[ -d "$build_dir" ]]; then
-                        local nested_rc=0
-                        _project_cache_holds_nested_repo "$build_dir" || nested_rc=$?
-                        [[ $nested_rc -gt 128 ]] && return "$nested_rc"
-                        if [[ $nested_rc -eq 1 ]]; then
-                            clean_project_cache_target "$build_dir" "Flutter build cache (build/)" || return $?
-                        fi
-                    fi
-                fi
                 ;;
         esac
     done < <(LC_ALL=C sort -u "$matches_file" 2> /dev/null)

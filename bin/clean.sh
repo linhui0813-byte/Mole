@@ -15,7 +15,11 @@ fi
 export LC_ALL=C
 export LANG=C
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+SCRIPT_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 source "$SCRIPT_DIR/../lib/core/common.sh"
 
 source "$SCRIPT_DIR/../lib/core/sudo.sh"
@@ -91,7 +95,11 @@ prepare_clean_preview_file() {
         MOLE_TEMP_FILES+=("$CLEAN_PREVIEW_STAGING_FILE")
         EXPORT_LIST_FILE="$CLEAN_PREVIEW_STAGING_FILE"
     else
-        ensure_user_file "$EXPORT_LIST_FILE"
+        ensure_user_file "$EXPORT_LIST_FILE" 2> /dev/null
+        # Only the exported copy is optional. Keep the accounting ledger mandatory.
+        if [[ ! -f "$EXPORT_LIST_FILE" || ! -w "$EXPORT_LIST_FILE" ]]; then
+            EXPORT_LIST_FILE=/dev/null
+        fi
     fi
 
     CLEAN_PREVIEW_LEDGER_FILE=$(create_temp_file) || return 1
@@ -104,6 +112,7 @@ run_clean_preview_as_invoking_user() {
 }
 
 publish_clean_preview_file() {
+    [[ "$EXPORT_LIST_FILE" != /dev/null ]] || return 1
     [[ -n "$CLEAN_PREVIEW_STAGING_FILE" ]] || return 0
     [[ -f "$CLEAN_PREVIEW_STAGING_FILE" && ! -L "$CLEAN_PREVIEW_STAGING_FILE" && -O "$CLEAN_PREVIEW_STAGING_FILE" ]] || return 1
     [[ -n "${SUDO_USER:-}" && "${SUDO_USER:-}" != "root" ]] || return 1
@@ -223,7 +232,7 @@ register_dry_run_cleanup_target() {
 
     local path="$1"
     local identity
-    identity=$(mole_path_identity "$path")
+    mole_path_identity "$path" identity
 
     if [[ ${#DRY_RUN_SEEN_IDENTITIES[@]} -gt 0 ]] && mole_identity_in_list "$identity" "${DRY_RUN_SEEN_IDENTITIES[@]}"; then
         return 1
@@ -243,7 +252,7 @@ append_dry_run_cleanup_target() {
     local item_count="${3:-1}"
     local size_known="${4:-true}"
     local identity
-    identity=$(mole_path_identity "$path")
+    mole_path_identity "$path" identity
 
     [[ "$size_kb" =~ ^[0-9]+$ ]] || {
         size_kb=0
@@ -280,17 +289,17 @@ record_dry_run_cleanup_target() {
         return "$pending_clean_cancel"
     fi
     if [[ "${_MOLE_DRY_RUN_TARGET_PREVALIDATED:-false}" != "true" ]]; then
-        if declare -f should_protect_path > /dev/null 2>&1 && should_protect_path "$path" 2> /dev/null; then
+        if declare -F should_protect_path > /dev/null 2>&1 && should_protect_path "$path" 2> /dev/null; then
             return 1
         fi
-        if declare -f is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path" 2> /dev/null; then
+        if declare -F is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path" 2> /dev/null; then
             return 1
         fi
-        if declare -f holds_compiled_model_cache > /dev/null 2>&1 && holds_compiled_model_cache "$path" 2> /dev/null; then
+        if declare -F holds_compiled_model_cache > /dev/null 2>&1 && holds_compiled_model_cache "$path" 2> /dev/null; then
             return 1
         fi
         # Keep preview eligibility identical to real cleanup (#1390 / PR #1391).
-        if declare -f _mole_should_refuse_live_user_cache_path > /dev/null 2>&1; then
+        if declare -F _mole_should_refuse_live_user_cache_path > /dev/null 2>&1; then
             local live_cache_state=0
             _mole_should_refuse_live_user_cache_path "$path" || live_cache_state=$?
             if [[ $live_cache_state -eq 0 || $live_cache_state -eq 2 ]]; then
@@ -301,9 +310,9 @@ record_dry_run_cleanup_target() {
                 return "$live_cache_state"
             fi
         fi
-        if declare -f _mole_is_sqlite_database_path > /dev/null 2>&1 &&
+        if declare -F _mole_is_sqlite_database_path > /dev/null 2>&1 &&
             _mole_is_sqlite_database_path "$path" &&
-            declare -f _mole_sqlite_database_in_use > /dev/null 2>&1; then
+            declare -F _mole_sqlite_database_in_use > /dev/null 2>&1; then
             local sqlite_state=0
             _mole_sqlite_database_in_use "$path" || sqlite_state=$?
             if [[ $sqlite_state -eq 0 || $sqlite_state -eq 2 ]]; then
@@ -312,6 +321,18 @@ record_dry_run_cleanup_target() {
             if mole_rc_timeout_or_signal "$sqlite_state"; then
                 _mole_record_clean_cancellation "$sqlite_state"
                 return "$sqlite_state"
+            fi
+        fi
+        if declare -F _mole_incomplete_download_open_state > /dev/null 2>&1 &&
+            { _mole_is_incomplete_download_path "$path" || _mole_is_electron_updater_cache_dir "$path"; }; then
+            local download_open_state=0
+            _mole_incomplete_download_open_state "$path" || download_open_state=$?
+            if [[ $download_open_state -eq 0 || $download_open_state -eq 2 ]]; then
+                return 1
+            fi
+            if mole_rc_timeout_or_signal "$download_open_state"; then
+                _mole_record_clean_cancellation "$download_open_state"
+                return "$download_open_state"
             fi
         fi
     fi
@@ -587,6 +608,10 @@ read_clean_sudo_password_remainder() {
         IFS= read -r -s remainder || true
     fi
 
+    # Strip trailing CR and bracketed-paste end marker if the user pasted.
+    remainder="${remainder%$'\r'}"
+    remainder="${remainder%$'\x1b[201~'}"
+    remainder="${remainder%$'\r'}"
     printf -v "$__remainder_var" '%s' "$remainder"
 }
 
@@ -638,9 +663,19 @@ prompt_for_system_clean() {
                 echo -e "${GREEN}${ICON_SUCCESS}${NC} Admin access granted"
                 echo ""
             else
-                SYSTEM_CLEAN=false
-                echo ""
-                echo -e "${YELLOW}Authentication failed${NC}, continuing with user-level cleanup"
+                unset typed_password password_remainder
+                # Direct first-key input can miss on a typo, first-char backspace,
+                # or pasted escape wrapper while sudo -S hides stderr; hand off to
+                # native sudo -v for standard retries, Touch ID, and real errors.
+                if ensure_sudo_session "System cleanup requires admin access"; then
+                    SYSTEM_CLEAN=true
+                    echo -e "${GREEN}${ICON_SUCCESS}${NC} Admin access granted"
+                    echo ""
+                else
+                    SYSTEM_CLEAN=false
+                    echo ""
+                    echo -e "${YELLOW}Authentication failed${NC}, continuing with user-level cleanup"
+                fi
             fi
             unset typed_password password_remainder
             break
@@ -683,6 +718,13 @@ cleanup() {
     stop_sudo_session
 
     show_cursor
+
+    # Close any open clean session started before an early exit, prompt cancel,
+    # or signal trap. Normal runs already called log_operation_session_end and
+    # cleared _MOLE_OPLOG_RUN_COMMAND.
+    if [[ "${_MOLE_OPLOG_RUN_COMMAND:-}" == "clean" ]]; then
+        log_operation_session_end "clean" "${files_cleaned:-0}" "${total_size_cleaned:-0}"
+    fi
 
     [[ -n "$CLEAN_STATUS_ON_SUCCESS" ]] || return 0
     case "$exit_code" in
@@ -2254,7 +2296,7 @@ perform_cleanup() {
     fi
 
     if [[ "$DRY_RUN" == "true" &&
-        ($total_size_cleaned -gt 0 || "$DRY_RUN_TOTAL_PARTIAL" == "true" || $files_cleaned -gt 0) ]]; then
+        ($total_size_cleaned -gt 0 || "$DRY_RUN_TOTAL_PARTIAL" == "true" || $files_cleaned -gt 0 || "$EXPORT_LIST_FILE" == /dev/null) ]]; then
         if publish_clean_preview_file; then
             summary_details+=("Detailed file list: ${GRAY}$CLEAN_PREVIEW_FINAL_FILE${NC}")
         else

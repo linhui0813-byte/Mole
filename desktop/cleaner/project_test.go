@@ -137,11 +137,15 @@ func TestAnalyzeProjectWhitelistAppearsDuringFinalSizing(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.home, ".config/mole"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(e.home, ".config/mole/whitelist"), []byte(e.home+"/Downloads/*/nested/keep[0-9]?.txt\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	// Upstream now protects a glob's parent even before its child exists.
+	// Create both the rule and its match inside the final size probe.
 	bin := strings.TrimPrefix(strings.Split(e.env[1], ":")[0], "PATH=")
-	stub := "#!/bin/bash\nprintf fixture > \"$HOME/Downloads/whole-project/nested/keep12.txt\"\nexec /usr/bin/du \"$@\"\n"
+	stub := `#!/bin/bash
+set -e
+printf '%s\n' "$HOME/Downloads/*/nested/keep[0-9]?.txt" > "$HOME/.config/mole/whitelist"
+printf fixture > "$HOME/Downloads/whole-project/nested/keep12.txt"
+exec /usr/bin/du "$@"
+`
 	if err := os.WriteFile(filepath.Join(bin, "du"), []byte(stub), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +155,7 @@ func TestAnalyzeProjectWhitelistAppearsDuringFinalSizing(t *testing.T) {
 	}
 	assertExists(t, filepath.Join(root, "nested/keep12.txt"), true)
 	if !b.Matches() {
-		t.Fatal("fixture changed root identity instead of reaching the descendant guard")
+		t.Fatal("fixture changed root identity instead of reaching the whitelist guard")
 	}
 }
 
